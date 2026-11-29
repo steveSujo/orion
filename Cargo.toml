@@ -1,8 +1,18 @@
 [package]
-name = "orion"
+name = "orion-vdb"
 version = "0.3.0"
-authors = ["Your Name <your.email@example.com>"]
+authors = ["Steve Sujo <65121688+steveSujo@users.noreply.github.com>"]
 edition = "2021"
+description = "Single-file embedded vector database in pure Rust with HNSW, SQ8 quantization, LWW-Element-Map CRDT sync, and optional AES-256-GCM encryption."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/steveSujo/orion"
+readme = "README.md"
+keywords = ["vector-database", "hnsw", "embedded", "crdt", "quantization"]
+categories = ["database-implementations", "data-structures"]
+
+[lib]
+name = "orion"
+path = "src/lib.rs"
 
 [dependencies]
 thiserror = "1.0"
@@ -11,13 +21,8 @@ serde_cbor = "0.11"
 memmap2 = "0.5"
 sha2 = "0.10"
 rand = "0.8"
-proptest = "1.0"
-quickcheck = "1.0"
-ndarray = "0.15"
 aes-gcm = "0.10"
 argon2 = "0.5"
-rayon = "1.8"
-bytemuck = { version = "1.14", features = ["derive"] }
 
 [dev-dependencies]
 criterion = "0.4"
@@ -26,5 +31,3 @@ tempfile = "3.3"
 [[bench]]
 name = "vdb_bench"
 harness = false
-
-
