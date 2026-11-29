@@ -723,6 +723,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "orion"
+version = "0.3.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "bytemuck",
+ "criterion",
+ "memmap2",
+ "ndarray",
+ "proptest",
+ "quickcheck",
+ "rand 0.8.8",
+ "rayon",
+ "serde",
+ "serde_cbor",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "os_str_bytes"
 version = "6.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1217,27 +1238,6 @@ checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
 dependencies = [
  "crypto-common",
  "subtle",
-]
-
-[[package]]
-name = "vdb"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "bytemuck",
- "criterion",
- "memmap2",
- "ndarray",
- "proptest",
- "quickcheck",
- "rand 0.8.8",
- "rayon",
- "serde",
- "serde_cbor",
- "sha2",
- "tempfile",
- "thiserror",
 ]
 
 [[package]]

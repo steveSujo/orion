@@ -32,6 +32,24 @@ pub struct QuantizedVector {
     pub dim: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Version {
+    pub timestamp_ms: u64,
+    pub counter: u64,
+    pub node_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorEntry {
+    pub version: Version,
+    pub value: Option<QuantizedVector>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorDelta {
+    pub entries: Vec<(u64, Version, Option<QuantizedVector>)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DistanceMetric {
     L2,
@@ -45,12 +63,10 @@ pub fn l2_distance(a: &[f32], b: &[f32]) -> Result<f32, VdbError> {
     }
     
     // Deterministic unrolled chunk iteration
-    let chunks_a = a.chunks_exact(4);
-    let chunks_b = b.chunks_exact(4);
-    let remainder_a = chunks_a.remainder();
-    let remainder_b = chunks_b.remainder();
+    let (chunks_a, remainder_a) = a.as_chunks::<4>();
+    let (chunks_b, remainder_b) = b.as_chunks::<4>();
 
-    let sum_chunks: f32 = chunks_a.zip(chunks_b)
+    let sum_chunks: f32 = chunks_a.iter().zip(chunks_b.iter())
         .map(|(chunk_a, chunk_b)| {
             let d0 = chunk_a[0] - chunk_b[0];
             let d1 = chunk_a[1] - chunk_b[1];

@@ -11,7 +11,7 @@ fn bench_vector_operations(c: &mut Criterion) {
         let raw_data: Vec<f32> = (0..384).map(|i| (i as f32).sin()).collect();
         let vector = Vector::new(raw_data).unwrap();
         b.iter(|| {
-            let quantized = quantize_sq8(&black_box(&vector.data));
+            let quantized = quantize_sq8(black_box(&vector.data));
             let _dequantized = dequantize_sq8(&quantized);
         });
     });
@@ -29,7 +29,7 @@ fn bench_vector_operations(c: &mut Criterion) {
 
     group.bench_function("hnsw_search_1k_vectors_top5", |b| {
         b.iter(|| {
-            let _results = db.search(&black_box(&query_data), 5).unwrap();
+            let _results = db.search(black_box(&query_data), 5).unwrap();
         });
     });
 

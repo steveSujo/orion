@@ -13,6 +13,7 @@ If you store raw 384-dimensional `f32` embeddings on constrained hardware, memor
 - **HNSW + Predicate Filtering (`search_with_filter`):** Plain ANN search often drops valid hits when you filter after truncation. `orion` expands the layer-0 search beam and applies your node-ID predicate during candidate collection so filtered queries keep their recall.
 - **SQ8 Scalar Quantization:** Compressing `f32` slices into `u8` codes cuts a 10,000-vector (384-d) index from ~6.1 MB down to ~1.5 MB. Because the quantizer keeps exact per-dimension bounds, asymmetric distance stays accurate enough for local knowledge bases without needing a GPU.
 - **Atomic Transactions & Optional Encryption:** Writes go through a transaction guard that rolls back cleanly on failure, and you can enable Argon2id key derivation with AES-256-GCM when the index holds sensitive data.
+- **LWW-Element-Map CRDT & Delta Log:** `upsert` and soft `delete` stamp `(timestamp_ms, counter, node_id)` versions into an encrypted `.vdb.delta` log while keeping `HnswGraph` strictly local and derived. `export_delta(&peer.watermarks())` and `merge(delta)` synchronize offline devices without corrupting graph links, and `CompactionPolicy` bounds delta growth and tombstone retention deterministically without background threads.
 
 ## Benchmarks
 
@@ -95,6 +96,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (id, distance) in filtered {
         println!("Filtered ID: {id}, distance: {distance}");
     }
+
+    // LWW-Element-Map CRDT mutations, compaction, and peer sync
+    db.upsert(1, Vector::new(vec![0.2; 384])?)?;
+    db.delete(2)?;
+    db.compact()?;
+
+    let mut peer = VectorDatabase::open_with_node_id("peer.vdb", None, Some(2))?;
+    let delta = db.export_delta(&peer.watermarks());
+    peer.merge(delta)?;
 
     Ok(())
 }

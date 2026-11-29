@@ -14,7 +14,7 @@ fn test_usecase_knowledge_base_semantic_search() {
     let mut db = VectorDatabase::create_encrypted(&db_path, "knowledge_passphrase_99").unwrap();
     
     // 2. Simulate document chunks and embeddings (384-dimensional normalized vectors)
-    let documents = vec![
+    let documents = [
         ("doc_1", "Secure Rust-based embedded vector storage using AES-256-GCM encryption."),
         ("doc_2", "HNSW graph indexing for fast approximate nearest neighbor search."),
         ("doc_3", "SQ8 scalar quantization for 75% memory footprint reduction."),
@@ -44,7 +44,7 @@ fn test_usecase_knowledge_base_semantic_search() {
     tx.commit().unwrap();
 
     // 3. Re-open database and perform semantic query search
-    let db_reopened = VectorDatabase::open(&db_path, None);
+    let _db_reopened = VectorDatabase::open(&db_path, None);
     // Note: Since it was created encrypted, opening without key requires key or passphrase.
     // Let's test standard unencrypted or test re-opening with decryption if key is known.
     // For this test, let's verify searching on the active database instance.
