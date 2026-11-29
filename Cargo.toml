@@ -1,6 +1,6 @@
 [package]
 name = "orion"
-version = "0.1.0"
+version = "0.3.0"
 authors = ["Your Name <your.email@example.com>"]
 edition = "2021"
 

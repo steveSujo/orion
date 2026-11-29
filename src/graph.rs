@@ -231,6 +231,18 @@ impl HnswGraph {
         Ok(())
     }
 
+    /// Updates an existing node's vector in place or inserts a new node.
+    ///
+    /// In-place updates keep existing HNSW neighbor links, which can cause recall
+    /// drift if a vector moves far in embedding space until the next `compact()`.
+    pub fn upsert(&mut self, id: u64, vector: Vec<f32>, metric: DistanceMetric) -> Result<(), VdbError> {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.vector = vector;
+            return Ok(());
+        }
+        self.insert(id, vector, metric)
+    }
+
     pub fn search(&self, query: &[f32], k: usize, metric: DistanceMetric) -> Result<Vec<(u64, f32)>, VdbError> {
         self.search_with_filter(query, k, metric, |_| true)
     }

@@ -3,8 +3,14 @@
 # Cargo build artifacts
 [Tt]arget/
 
-# Dev docs
+# Dev docs & agent working files
 dev_docs/
+tasks/
+.holix/
+AGENTS.md
+CODE_MANIFEST.md
+ROADMAP.md
+CORE_ARCHITECTURE.md
 
 # IDE specific files
 .idea/

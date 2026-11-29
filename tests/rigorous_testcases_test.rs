@@ -1,6 +1,6 @@
 #![cfg(test)]
 use orion::database::{Database, VectorDatabase, DatabaseError};
-use orion::types::{Vector, DistanceMetric, l2_distance, cosine_similarity, dot_product, quantize_sq8, quantized_l2_distance};
+use orion::types::{Vector, l2_distance, cosine_similarity, dot_product, quantize_sq8, quantized_l2_distance};
 use orion::error::VdbError;
 use tempfile::tempdir;
 
@@ -103,10 +103,10 @@ fn test_search_multi_metric_precision() {
 fn test_search_sq8_quantization_relative_error() {
     let original = vec![0.1, 0.3, 0.5, 0.7, 0.9];
     let q1 = quantize_sq8(&original);
-    let q2 = quantize_sq8(&vec![0.12, 0.31, 0.49, 0.72, 0.88]);
+    let q2 = quantize_sq8(&[0.12, 0.31, 0.49, 0.72, 0.88]);
     
     let q_dist = quantized_l2_distance(&q1, &q2).unwrap();
-    let exact_dist = l2_distance(&original, &vec![0.12, 0.31, 0.49, 0.72, 0.88]).unwrap();
+    let exact_dist = l2_distance(&original, &[0.12, 0.31, 0.49, 0.72, 0.88]).unwrap();
     
     let rel_err = (q_dist - exact_dist).abs() / (exact_dist + 1e-6);
     assert!(rel_err < 0.1, "SQ8 relative error {rel_err} too high");
