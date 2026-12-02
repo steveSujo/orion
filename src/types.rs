@@ -1,7 +1,6 @@
-use serde::{Serialize, Deserialize};
 use crate::error::VdbError;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Vector {
     pub data: Vec<f32>,
 }
@@ -24,7 +23,7 @@ impl Vector {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QuantizedVector {
     pub data: Vec<u8>,
     pub min_val: f32,
@@ -32,25 +31,25 @@ pub struct QuantizedVector {
     pub dim: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     pub timestamp_ms: u64,
     pub counter: u64,
     pub node_id: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VectorEntry {
     pub version: Version,
     pub value: Option<QuantizedVector>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VectorDelta {
     pub entries: Vec<(u64, Version, Option<QuantizedVector>)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistanceMetric {
     L2,
     Cosine,

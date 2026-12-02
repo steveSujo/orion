@@ -1,7 +1,9 @@
 #![cfg(test)]
+#[cfg(feature = "storage")]
 use orion::database::{Database, VectorDatabase, DatabaseError};
 use orion::types::{Vector, l2_distance, cosine_similarity, dot_product, quantize_sq8, quantized_l2_distance};
 use orion::error::VdbError;
+#[cfg(feature = "storage")]
 use tempfile::tempdir;
 
 #[test]
@@ -32,6 +34,7 @@ fn test_edge_case_zero_magnitude_vectors() {
     assert_eq!(sim_zero, 0.0);
 }
 
+#[cfg(feature = "storage")]
 #[test]
 fn test_edge_case_duplicate_and_identical_vectors() {
     let dir = tempdir().unwrap();
@@ -47,6 +50,7 @@ fn test_edge_case_duplicate_and_identical_vectors() {
     assert!(db.insert(101, v_identical).is_ok());
 }
 
+#[cfg(feature = "storage")]
 #[test]
 fn test_edge_case_single_node_search() {
     let dir = tempdir().unwrap();
@@ -61,6 +65,7 @@ fn test_edge_case_single_node_search() {
     assert_eq!(results[0].0, 1);
 }
 
+#[cfg(feature = "storage")]
 #[test]
 fn test_search_exact_match() {
     let dir = tempdir().unwrap();

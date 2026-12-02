@@ -1,23 +1,42 @@
-use thiserror::Error;
+use std::fmt;
 
-#[derive(Debug, PartialEq, Eq, Error)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum VdbError {
-    #[error("I/O error: {0}")]
     Io(String),
-    #[error("Serialization error: {0}")]
     Serialization(String),
-    #[error("Checksum mismatch: expected {expected}, found {found}")]
     ChecksumMismatch { expected: String, found: String },
-    #[error("Cryptographic error: {0}")]
-    Crypto(String),
-    #[error("Vector not found with id: {0}")]
     VectorNotFound(u64),
-    #[error("Duplicate vector id: {0}")]
     DuplicateId(u64),
-    #[error("Dimension mismatch: expected {expected}, found {found}")]
     DimensionMismatch { expected: usize, found: usize },
-    #[error("Invalid parameter: {0}")]
     InvalidParameter(String),
-    #[error("Transaction aborted or conflict: {0}")]
     TransactionError(String),
+    NonFiniteVector { index: usize },
+    SnapshotRequired { node_id: u64 },
 }
+
+impl fmt::Display for VdbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
+            Self::Serialization(msg) => write!(f, "Serialization error: {msg}"),
+            Self::ChecksumMismatch { expected, found } => {
+                write!(f, "Checksum mismatch: expected {expected}, found {found}")
+            }
+            Self::VectorNotFound(id) => write!(f, "Vector not found with id: {id}"),
+            Self::DuplicateId(id) => write!(f, "Duplicate vector id: {id}"),
+            Self::DimensionMismatch { expected, found } => {
+                write!(f, "Dimension mismatch: expected {expected}, found {found}")
+            }
+            Self::InvalidParameter(msg) => write!(f, "Invalid parameter: {msg}"),
+            Self::TransactionError(msg) => write!(f, "Transaction aborted or conflict: {msg}"),
+            Self::NonFiniteVector { index } => {
+                write!(f, "Vector contains non-finite coordinate at index {index}")
+            }
+            Self::SnapshotRequired { node_id } => {
+                write!(f, "Snapshot required: peer lagging behind compacted horizon for node {node_id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for VdbError {}

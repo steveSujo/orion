@@ -1,11 +1,9 @@
-use serde::{Serialize, Deserialize};
 use crate::error::VdbError;
 use crate::types::{DistanceMetric, l2_distance, cosine_similarity, dot_product};
 use std::collections::{HashMap, HashSet, BinaryHeap};
 use std::cmp::Ordering;
-use rand::Rng;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HnswConfig {
     pub m: usize,
     pub m0: usize,
@@ -27,7 +25,7 @@ impl Default for HnswConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HnswNode {
     pub id: u64,
     pub vector: Vec<f32>,
@@ -61,7 +59,7 @@ impl PartialOrd for Candidate {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HnswGraph {
     pub config: HnswConfig,
     pub nodes: HashMap<u64, HnswNode>,
@@ -113,7 +111,7 @@ impl HnswGraph {
             return Err(VdbError::DuplicateId(id));
         }
 
-        let level = self.generate_random_level();
+        let level = self.generate_random_level(id);
         let mut neighbors = vec![Vec::new(); level + 1];
 
         if let Some(ep) = self.entry_point {
@@ -352,9 +350,15 @@ impl HnswGraph {
         Ok(c_list)
     }
 
-    fn generate_random_level(&self) -> usize {
-        let mut rng = rand::thread_rng();
-        let r: f64 = rng.gen();
+    fn generate_random_level(&self, id: u64) -> usize {
+        // Deterministic SplitMix64 mixing on (id ^ nodes.len()) so level assignment needs no external RNG.
+        let mut z = id
+            .wrapping_add((self.nodes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let r = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
         let r = if r == 0.0 { 1.0 } else { r };
         (-r.ln() * self.config.ml).floor() as usize
     }
