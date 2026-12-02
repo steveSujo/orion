@@ -9,6 +9,7 @@
 dev_docs/
 tasks/
 .holix/
+lean/.lake/
 AGENTS.md
 CODE_MANIFEST.md
 ROADMAP.md

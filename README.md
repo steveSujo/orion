@@ -73,7 +73,7 @@ Add `orion-vdb` to your `Cargo.toml` (the Rust library target remains `orion`):
 
 ```toml
 [dependencies]
-orion-vdb = "0.3.0"
+orion-vdb = "0.4.0"
 ```
 
 ## Quick Start
