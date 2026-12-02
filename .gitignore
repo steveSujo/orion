@@ -4,6 +4,8 @@
 [Tt]arget/
 
 # Dev docs & agent working files
+.rough_docs/
+.venv/
 dev_docs/
 tasks/
 .holix/

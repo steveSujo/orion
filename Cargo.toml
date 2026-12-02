@@ -9,6 +9,14 @@ repository = "https://github.com/steveSujo/orion"
 readme = "README.md"
 keywords = ["vector-database", "hnsw", "embedded", "crdt", "quantization"]
 categories = ["database-implementations", "data-structures"]
+exclude = [
+    ".rough_docs/",
+    ".venv/",
+    ".holix/",
+    ".github/",
+    ".gitignore",
+    "AGENTS.md",
+]
 
 [lib]
 name = "orion"
