@@ -232,3 +232,31 @@ pub fn quantized_l2_distance(a: &QuantizedVector, b: &QuantizedVector) -> Result
     let decomp_b = dequantize_sq8(b);
     l2_distance(&decomp_a, &decomp_b)
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_sq8_finite_quantize_and_adc() {
+        let v: [f32; 4] = kani::any();
+        let q: [f32; 4] = kani::any();
+        for x in v.iter().chain(q.iter()) {
+            kani::assume(x.is_finite());
+        }
+        let qv = quantize_sq8(&v);
+        assert!(qv.scale.is_finite());
+        let d = adc_l2_sq8(&q, &qv).unwrap();
+        assert!(!d.is_nan());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_rejects_non_finite_inputs() {
+        let v: [f32; 4] = kani::any();
+        kani::assume(!v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() || !v[3].is_finite());
+        let res = validate_finite(&v);
+        assert!(matches!(res, Err(VdbError::NonFiniteVector { .. })));
+    }
+}

@@ -505,3 +505,28 @@ fn test_compacted_horizon_returns_snapshot_required() {
     let res = node_a.export_delta(&node_b.watermarks());
     assert!(matches!(res, Err(VdbError::SnapshotRequired { .. })));
 }
+
+#[cfg(feature = "storage")]
+#[test]
+fn test_corrupt_vdb_header_rejected_safely() {
+    use orion::database::{validate_csr_layout, validate_vdb_layout};
+
+    assert!(validate_vdb_layout(&[0u8; 16], false).is_err());
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("corrupt_csr.vdb");
+    {
+        let mut db = VectorDatabase::open(&db_path, None).unwrap();
+        db.insert(1, Vector::new(vec![1.0, 2.0, 3.0, 4.0]).unwrap()).unwrap();
+        db.insert(2, Vector::new(vec![4.0, 3.0, 2.0, 1.0]).unwrap()).unwrap();
+        db.flush().unwrap();
+    }
+
+    let bytes = std::fs::read(&db_path).unwrap();
+    let header = validate_vdb_layout(&bytes, true).unwrap();
+    assert!(validate_csr_layout(&bytes, &header).is_ok());
+
+    // Truncated CSR slice must return Err, never panic
+    let truncated = &bytes[..header.csr_offset as usize + 4];
+    assert!(validate_csr_layout(truncated, &header).is_err());
+}

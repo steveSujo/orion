@@ -1,6 +1,6 @@
 use crate::error::VdbError;
 use crate::types::{DistanceMetric, l2_distance, cosine_similarity, dot_product, validate_finite};
-use std::collections::{HashMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone)]
@@ -62,7 +62,7 @@ impl PartialOrd for Candidate {
 pub struct HnswGraph {
     pub config: HnswConfig,
     pub nodes: Vec<HnswNode>,
-    pub id_to_slot: HashMap<u64, usize>,
+    pub id_to_slot: BTreeMap<u64, usize>,
     pub entry_point: Option<usize>,
     pub max_level: usize,
 }
@@ -72,7 +72,7 @@ impl HnswGraph {
         Self {
             config,
             nodes: Vec::new(),
-            id_to_slot: HashMap::new(),
+            id_to_slot: BTreeMap::new(),
             entry_point: None,
             max_level: 0,
         }
@@ -147,7 +147,6 @@ impl HnswGraph {
         }
 
         self.nodes.reserve(items.len());
-        self.id_to_slot.reserve(items.len());
         for &(id, slice) in items {
             self.insert(id, slice.to_vec(), metric)?;
         }
@@ -385,8 +384,13 @@ impl HnswGraph {
                         if d < farthest_c.distance || c_list.len() < ef {
                             let candidate = Candidate { slot: neighbor, distance: d };
                             v.push(candidate.clone());
-                            c_list.push(candidate);
-                            c_list.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.slot.cmp(&b.slot)));
+                            // Insert in sorted order (O(ef) vs full sort_by on every neighbor).
+                            let pos = c_list.partition_point(|x| {
+                                x.distance.total_cmp(&candidate.distance) == Ordering::Less
+                                    || (x.distance.total_cmp(&candidate.distance) == Ordering::Equal
+                                        && x.slot < candidate.slot)
+                            });
+                            c_list.insert(pos, candidate);
                             if c_list.len() > ef {
                                 c_list.truncate(ef);
                             }
@@ -410,5 +414,34 @@ impl HnswGraph {
         let r = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
         let r = if r == 0.0 { 1.0 } else { r };
         (-r.ln() * self.config.ml).floor() as usize
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_hnsw_filter_all_rejected() {
+        let mut config = HnswConfig::default();
+        config.ef_search = 1;
+        let graph = HnswGraph {
+            config,
+            nodes: vec![HnswNode {
+                id: 1,
+                vector: vec![0.0, 0.0],
+                level: 0,
+                neighbors: vec![vec![]],
+            }],
+            id_to_slot: BTreeMap::new(),
+            entry_point: Some(0),
+            max_level: 0,
+        };
+        let q: [f32; 2] = kani::any();
+        kani::assume(q[0].is_finite() && q[1].is_finite());
+        kani::assume(q[0].abs() <= 1000.0 && q[1].abs() <= 1000.0);
+        let hits = graph.search_with_filter(&q, 1, DistanceMetric::L2, |_| false).unwrap();
+        assert!(hits.is_empty());
     }
 }

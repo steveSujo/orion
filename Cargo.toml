@@ -41,3 +41,6 @@ tempfile = "3.3"
 [[bench]]
 name = "vdb_bench"
 harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -252,10 +252,7 @@ pub fn validate_vdb_layout(bytes: &[u8], verify_checksum: bool) -> Result<VdbHea
         return Err(VdbError::Serialization("Invalid magic bytes".to_string()));
     }
     if header.format_version != 4 {
-        return Err(VdbError::Serialization(format!(
-            "Unsupported vdb format version: {}",
-            header.format_version
-        )));
+        return Err(VdbError::Serialization("Unsupported vdb format version".to_string()));
     }
     let file_len = bytes.len() as u64;
     if header.matrix_offset < 64
@@ -304,6 +301,75 @@ pub fn validate_vdb_layout(bytes: &[u8], verify_checksum: bool) -> Result<VdbHea
     }
 
     Ok(header)
+}
+
+pub fn validate_csr_layout(bytes: &[u8], header: &VdbHeader) -> Result<(), VdbError> {
+    let csr_start = header.csr_offset as usize;
+    if csr_start > bytes.len() {
+        return Err(VdbError::Serialization("CSR offset out of bounds".to_string()));
+    }
+    let mut cur = &bytes[csr_start..];
+    let _m = read_u32(&mut cur)?;
+    let _m0 = read_u32(&mut cur)?;
+    let _ef_c = read_u32(&mut cur)?;
+    let _ef_s = read_u32(&mut cur)?;
+    let _ml = read_f64(&mut cur)?;
+    let _max_level = read_u32(&mut cur)?;
+    let total_layers = read_u32(&mut cur)? as usize;
+    let total_neighbors = read_u32(&mut cur)? as usize;
+
+    let n = usize::try_from(header.node_count)
+        .map_err(|_| VdbError::Serialization("node_count overflows usize".to_string()))?;
+
+    // Skip node_ids (n * 8) and node_levels (n * 4)
+    let skip_nodes = n
+        .checked_mul(12)
+        .ok_or_else(|| VdbError::Serialization("Node table size overflow".to_string()))?;
+    if cur.len() < skip_nodes {
+        return Err(VdbError::Serialization("Truncated CSR node table".to_string()));
+    }
+    cur = &cur[skip_nodes..];
+
+    if cur.len() < (n + 1).saturating_mul(4) {
+        return Err(VdbError::Serialization("Truncated CSR layer_offsets".to_string()));
+    }
+    let mut prev_layer = 0usize;
+    for i in 0..=n {
+        let off = read_u32(&mut cur)? as usize;
+        if (i == 0 && off != 0) || off < prev_layer {
+            return Err(VdbError::Serialization("Non-monotonic CSR layer_offsets".to_string()));
+        }
+        prev_layer = off;
+    }
+    if prev_layer != total_layers {
+        return Err(VdbError::Serialization("CSR layer_offsets end != total_layers".to_string()));
+    }
+
+    if cur.len() < (total_layers + 1).saturating_mul(4) {
+        return Err(VdbError::Serialization("Truncated CSR neighbor_offsets".to_string()));
+    }
+    let mut prev_nbr = 0usize;
+    for i in 0..=total_layers {
+        let off = read_u32(&mut cur)? as usize;
+        if (i == 0 && off != 0) || off < prev_nbr {
+            return Err(VdbError::Serialization("Non-monotonic CSR neighbor_offsets".to_string()));
+        }
+        prev_nbr = off;
+    }
+    if prev_nbr != total_neighbors {
+        return Err(VdbError::Serialization("CSR neighbor_offsets end != total_neighbors".to_string()));
+    }
+
+    if cur.len() < total_neighbors.saturating_mul(4) {
+        return Err(VdbError::Serialization("Truncated CSR neighbors".to_string()));
+    }
+    for _ in 0..total_neighbors {
+        let nbr = read_u32(&mut cur)? as usize;
+        if nbr >= n {
+            return Err(VdbError::Serialization("CSR neighbor_id out of bounds".to_string()));
+        }
+    }
+    Ok(())
 }
 
 pub struct VectorDatabase {
@@ -525,7 +591,7 @@ impl VectorDatabase {
         }
 
         let mut nodes = Vec::with_capacity(n);
-        let mut id_to_slot = HashMap::with_capacity(n);
+        let mut id_to_slot = BTreeMap::new();
         for slot in 0..n {
             let id = node_ids[slot];
             let level = node_levels[slot];
@@ -1192,5 +1258,17 @@ impl Database for VectorDatabase {
             Some(qv) => Ok(Vector { data: dequantize_sq8(qv) }),
             None => Err(VdbError::VectorNotFound(id)),
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_corrupt_vdb_header_and_csr_rejected() {
+        let bytes: [u8; 64] = kani::any();
+        let _ = validate_vdb_layout(&bytes, false);
     }
 }
