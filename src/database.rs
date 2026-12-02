@@ -130,8 +130,8 @@ fn read_f64(cur: &mut &[u8]) -> Result<f64, VdbError> {
 fn encode_qv(buf: &mut Vec<u8>, qv: &QuantizedVector) {
     write_u32(buf, qv.data.len() as u32);
     buf.extend_from_slice(&qv.data);
-    write_f32(buf, qv.min_val);
-    write_f32(buf, qv.max_val);
+    write_f32(buf, qv.min);
+    write_f32(buf, qv.scale);
 }
 
 fn decode_qv(cur: &mut &[u8]) -> Result<QuantizedVector, VdbError> {
@@ -141,10 +141,10 @@ fn decode_qv(cur: &mut &[u8]) -> Result<QuantizedVector, VdbError> {
     }
     let data = cur[..len].to_vec();
     *cur = &cur[len..];
-    let min_val = read_f32(cur)?;
-    let max_val = read_f32(cur)?;
+    let min = read_f32(cur)?;
+    let scale = read_f32(cur)?;
     let dim = data.len();
-    Ok(QuantizedVector { data, min_val, max_val, dim })
+    Ok(QuantizedVector { data, min, scale, dim })
 }
 
 fn encode_delta_frame(id: u64, ver: Version, val: &Option<QuantizedVector>) -> Vec<u8> {
@@ -197,13 +197,13 @@ fn encode_payload(payload: &DatabasePayload) -> Vec<u8> {
     match payload.graph.entry_point {
         Some(ep) => {
             buf.push(1);
-            write_u64(&mut buf, ep);
+            write_u64(&mut buf, ep as u64);
         }
         None => buf.push(0),
     }
     write_u32(&mut buf, payload.graph.max_level as u32);
     write_u32(&mut buf, payload.graph.nodes.len() as u32);
-    for node in payload.graph.nodes.values() {
+    for node in &payload.graph.nodes {
         write_u64(&mut buf, node.id);
         write_u32(&mut buf, node.vector.len() as u32);
         for &x in &node.vector {
@@ -214,7 +214,7 @@ fn encode_payload(payload: &DatabasePayload) -> Vec<u8> {
         for layer in &node.neighbors {
             write_u32(&mut buf, layer.len() as u32);
             for &nbr in layer {
-                write_u64(&mut buf, nbr);
+                write_u64(&mut buf, nbr as u64);
             }
         }
     }
@@ -250,11 +250,12 @@ fn decode_payload(bytes: &[u8]) -> Result<DatabasePayload, VdbError> {
     }
     let has_ep = cur[0];
     cur = &cur[1..];
-    let entry_point = if has_ep == 1 { Some(read_u64(&mut cur)?) } else { None };
+    let entry_point = if has_ep == 1 { Some(read_u64(&mut cur)? as usize) } else { None };
     let max_level = read_u32(&mut cur)? as usize;
     let node_count = read_u32(&mut cur)? as usize;
-    let mut nodes = HashMap::with_capacity(node_count);
-    for _ in 0..node_count {
+    let mut nodes = Vec::with_capacity(node_count);
+    let mut id_to_slot = HashMap::with_capacity(node_count);
+    for slot in 0..node_count {
         let id = read_u64(&mut cur)?;
         let vec_len = read_u32(&mut cur)? as usize;
         let mut vector = Vec::with_capacity(vec_len);
@@ -268,11 +269,12 @@ fn decode_payload(bytes: &[u8]) -> Result<DatabasePayload, VdbError> {
             let nbr_count = read_u32(&mut cur)? as usize;
             let mut layer = Vec::with_capacity(nbr_count);
             for _ in 0..nbr_count {
-                layer.push(read_u64(&mut cur)?);
+                layer.push(read_u64(&mut cur)? as usize);
             }
             neighbors.push(layer);
         }
-        nodes.insert(id, HnswNode { id, vector, level, neighbors });
+        id_to_slot.insert(id, slot);
+        nodes.push(HnswNode { id, vector, level, neighbors });
     }
     let entry_count = read_u32(&mut cur)? as usize;
     let mut entries = HashMap::with_capacity(entry_count);
@@ -300,7 +302,7 @@ fn decode_payload(bytes: &[u8]) -> Result<DatabasePayload, VdbError> {
         );
     }
     Ok(DatabasePayload {
-        graph: HnswGraph { config, nodes, entry_point, max_level },
+        graph: HnswGraph { config, nodes, id_to_slot, entry_point, max_level },
         node_id,
         entries,
     })

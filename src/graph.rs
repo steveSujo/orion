@@ -1,6 +1,6 @@
 use crate::error::VdbError;
-use crate::types::{DistanceMetric, l2_distance, cosine_similarity, dot_product};
-use std::collections::{HashMap, HashSet, BinaryHeap};
+use crate::types::{DistanceMetric, l2_distance, cosine_similarity, dot_product, validate_finite};
+use std::collections::{HashMap, BinaryHeap};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone)]
@@ -30,26 +30,25 @@ pub struct HnswNode {
     pub id: u64,
     pub vector: Vec<f32>,
     pub level: usize,
-    pub neighbors: Vec<Vec<u64>>, // neighbors per level
+    pub neighbors: Vec<Vec<usize>>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Candidate {
-    id: u64,
+    slot: usize,
     distance: f32,
 }
 
 impl PartialEq for Candidate {
     fn eq(&self, other: &Self) -> bool {
-        self.distance == other.distance && self.id == other.id
+        self.distance == other.distance && self.slot == other.slot
     }
 }
 impl Eq for Candidate {}
 
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.distance.total_cmp(&self.distance)
-            .then_with(|| other.id.cmp(&self.id))
+        other.distance.total_cmp(&self.distance).then_with(|| other.slot.cmp(&self.slot))
     }
 }
 
@@ -62,8 +61,9 @@ impl PartialOrd for Candidate {
 #[derive(Debug, Clone)]
 pub struct HnswGraph {
     pub config: HnswConfig,
-    pub nodes: HashMap<u64, HnswNode>,
-    pub entry_point: Option<u64>,
+    pub nodes: Vec<HnswNode>,
+    pub id_to_slot: HashMap<u64, usize>,
+    pub entry_point: Option<usize>,
     pub max_level: usize,
 }
 
@@ -71,10 +71,19 @@ impl HnswGraph {
     pub fn new(config: HnswConfig) -> Self {
         Self {
             config,
-            nodes: HashMap::new(),
+            nodes: Vec::new(),
+            id_to_slot: HashMap::new(),
             entry_point: None,
             max_level: 0,
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
     }
 
     pub fn distance(&self, a: &[f32], b: &[f32], metric: DistanceMetric) -> Result<f32, VdbError> {
@@ -86,15 +95,11 @@ impl HnswGraph {
     }
 
     pub fn verify_link_consistency(&self) -> bool {
-        for (&u_id, u_node) in &self.nodes {
-            for (level, neighbors) in u_node.neighbors.iter().enumerate() {
-                for &v_id in neighbors {
-                    if let Some(v_node) = self.nodes.get(&v_id) {
-                        if level < v_node.neighbors.len() {
-                            if !v_node.neighbors[level].contains(&u_id) {
-                                return false;
-                            }
-                        } else {
+        for (u_slot, u_node) in self.nodes.iter().enumerate() {
+            for (level, nbrs) in u_node.neighbors.iter().enumerate() {
+                for &v_slot in nbrs {
+                    if let Some(v_node) = self.nodes.get(v_slot) {
+                        if level >= v_node.neighbors.len() || !v_node.neighbors[level].contains(&u_slot) {
                             return false;
                         }
                     } else {
@@ -106,36 +111,78 @@ impl HnswGraph {
         true
     }
 
+    pub fn insert_slice(&mut self, id: u64, vector: &[f32], metric: DistanceMetric) -> Result<(), VdbError> {
+        validate_finite(vector)?;
+        self.insert(id, vector.to_vec(), metric)
+    }
+
+    pub fn upsert_slice(&mut self, id: u64, vector: &[f32], metric: DistanceMetric) -> Result<(), VdbError> {
+        validate_finite(vector)?;
+        self.upsert(id, vector.to_vec(), metric)
+    }
+
+    pub fn insert_batch(&mut self, items: &[(u64, &[f32])], metric: DistanceMetric) -> Result<(), VdbError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let expected_dim = self
+            .nodes
+            .first()
+            .map(|n| n.vector.len())
+            .unwrap_or(items[0].1.len());
+
+        let mut seen_ids = Vec::with_capacity(items.len());
+        for &(id, slice) in items {
+            validate_finite(slice)?;
+            if slice.len() != expected_dim {
+                return Err(VdbError::DimensionMismatch {
+                    expected: expected_dim,
+                    found: slice.len(),
+                });
+            }
+            if self.id_to_slot.contains_key(&id) || seen_ids.contains(&id) {
+                return Err(VdbError::DuplicateId(id));
+            }
+            seen_ids.push(id);
+        }
+
+        self.nodes.reserve(items.len());
+        self.id_to_slot.reserve(items.len());
+        for &(id, slice) in items {
+            self.insert(id, slice.to_vec(), metric)?;
+        }
+        Ok(())
+    }
+
     pub fn insert(&mut self, id: u64, vector: Vec<f32>, metric: DistanceMetric) -> Result<(), VdbError> {
-        if self.nodes.contains_key(&id) {
+        validate_finite(&vector)?;
+        if self.id_to_slot.contains_key(&id) {
             return Err(VdbError::DuplicateId(id));
         }
 
+        let new_slot = self.nodes.len();
         let level = self.generate_random_level(id);
         let mut neighbors = vec![Vec::new(); level + 1];
 
         if let Some(ep) = self.entry_point {
             let mut curr_obj = ep;
-            let mut curr_dist = self.distance(&vector, &self.nodes[&curr_obj].vector, metric)?;
+            let mut curr_dist = self.distance(&vector, &self.nodes[curr_obj].vector, metric)?;
             let max_l = self.max_level;
 
             if max_l > level {
                 let mut current_level = max_l;
-                while current_level > level {
+                loop {
                     let mut changed = true;
                     while changed {
                         changed = false;
-                        if let Some(node) = self.nodes.get(&curr_obj) {
-                            if current_level < node.neighbors.len() {
-                                for &neighbor in &node.neighbors[current_level] {
-                                    if let Some(n_node) = self.nodes.get(&neighbor) {
-                                        let d = self.distance(&vector, &n_node.vector, metric)?;
-                                        if d < curr_dist {
-                                            curr_dist = d;
-                                            curr_obj = neighbor;
-                                            changed = true;
-                                        }
-                                    }
+                        if current_level < self.nodes[curr_obj].neighbors.len() {
+                            for i in 0..self.nodes[curr_obj].neighbors[current_level].len() {
+                                let neighbor = self.nodes[curr_obj].neighbors[current_level][i];
+                                let d = self.distance(&vector, &self.nodes[neighbor].vector, metric)?;
+                                if d < curr_dist {
+                                    curr_dist = d;
+                                    curr_obj = neighbor;
+                                    changed = true;
                                 }
                             }
                         }
@@ -152,17 +199,17 @@ impl HnswGraph {
             loop {
                 let w = self.search_layer(&vector, &[curr_obj], self.config.ef_construction, current_level, metric)?;
                 let m_max = if current_level == 0 { self.config.m0 } else { self.config.m };
-                let selected_neighbors: Vec<u64> = w.iter().take(m_max).map(|c| c.id).collect();
-                
+                let selected_neighbors: Vec<usize> = w.iter().take(m_max).map(|c| c.slot).collect();
+
                 neighbors[current_level] = selected_neighbors.clone();
 
-                for &n_id in &selected_neighbors {
+                for &n_slot in &selected_neighbors {
                     let mut should_prune = false;
                     let mut newly_added = false;
-                    if let Some(n_node) = self.nodes.get_mut(&n_id) {
+                    if let Some(n_node) = self.nodes.get_mut(n_slot) {
                         if current_level < n_node.neighbors.len() {
-                            if !n_node.neighbors[current_level].contains(&id) {
-                                n_node.neighbors[current_level].push(id);
+                            if !n_node.neighbors[current_level].contains(&new_slot) {
+                                n_node.neighbors[current_level].push(new_slot);
                                 newly_added = true;
                             }
                             if n_node.neighbors[current_level].len() > m_max {
@@ -172,37 +219,37 @@ impl HnswGraph {
                     }
 
                     if should_prune {
-                        let query_v = self.nodes[&n_id].vector.clone();
-                        let n_list = std::mem::take(&mut self.nodes.get_mut(&n_id).unwrap().neighbors[current_level]);
-                        let mut neighbor_distances: Vec<(u64, f32)> = n_list.iter()
-                            .map(|&nid| {
-                                let v = if nid == id {
+                        let query_v = self.nodes[n_slot].vector.clone();
+                        let n_list = std::mem::take(&mut self.nodes[n_slot].neighbors[current_level]);
+                        let mut neighbor_distances: Vec<(usize, f32)> = n_list.iter()
+                            .map(|&nslot| {
+                                let v = if nslot == new_slot {
                                     &vector
                                 } else {
-                                    &self.nodes[&nid].vector
+                                    &self.nodes[nslot].vector
                                 };
                                 let d = match metric {
                                     DistanceMetric::L2 => l2_distance(&query_v, v).unwrap_or(0.0),
                                     DistanceMetric::Cosine => 1.0 - cosine_similarity(&query_v, v).unwrap_or(0.0),
                                     DistanceMetric::DotProduct => -dot_product(&query_v, v).unwrap_or(0.0),
                                 };
-                                (nid, d)
+                                (nslot, d)
                             })
                             .collect();
                         neighbor_distances.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                        let mut sorted_list: Vec<u64> = neighbor_distances.into_iter().map(|(nid, _)| nid).collect();
+                        let mut sorted_list: Vec<usize> = neighbor_distances.into_iter().map(|(nslot, _)| nslot).collect();
                         sorted_list.truncate(m_max);
-                        if newly_added && !sorted_list.contains(&id) {
+                        if newly_added && !sorted_list.contains(&new_slot) {
                             if sorted_list.len() >= m_max {
                                 sorted_list.pop();
                             }
-                            sorted_list.push(id);
+                            sorted_list.push(new_slot);
                         }
-                        self.nodes.get_mut(&n_id).unwrap().neighbors[current_level] = sorted_list;
+                        self.nodes[n_slot].neighbors[current_level] = sorted_list;
                     }
                 }
 
-                curr_obj = w.first().map(|c| c.id).unwrap_or(curr_obj);
+                curr_obj = w.first().map(|c| c.slot).unwrap_or(curr_obj);
 
                 if current_level == 0 {
                     break;
@@ -212,10 +259,10 @@ impl HnswGraph {
 
             if level > max_l {
                 self.max_level = level;
-                self.entry_point = Some(id);
+                self.entry_point = Some(new_slot);
             }
         } else {
-            self.entry_point = Some(id);
+            self.entry_point = Some(new_slot);
             self.max_level = level;
         }
 
@@ -225,7 +272,8 @@ impl HnswGraph {
             level,
             neighbors,
         };
-        self.nodes.insert(id, node);
+        self.nodes.push(node);
+        self.id_to_slot.insert(id, new_slot);
         Ok(())
     }
 
@@ -234,8 +282,9 @@ impl HnswGraph {
     /// In-place updates keep existing HNSW neighbor links, which can cause recall
     /// drift if a vector moves far in embedding space until the next `compact()`.
     pub fn upsert(&mut self, id: u64, vector: Vec<f32>, metric: DistanceMetric) -> Result<(), VdbError> {
-        if let Some(node) = self.nodes.get_mut(&id) {
-            node.vector = vector;
+        validate_finite(&vector)?;
+        if let Some(&slot) = self.id_to_slot.get(&id) {
+            self.nodes[slot].vector = vector;
             return Ok(());
         }
         self.insert(id, vector, metric)
@@ -255,13 +304,14 @@ impl HnswGraph {
     where
         F: Fn(u64) -> bool,
     {
+        validate_finite(query)?;
         let ep = match self.entry_point {
             Some(ep) => ep,
             None => return Ok(Vec::new()),
         };
 
         let mut curr_obj = ep;
-        let mut curr_dist = self.distance(query, &self.nodes[&curr_obj].vector, metric)?;
+        let mut curr_dist = self.distance(query, &self.nodes[curr_obj].vector, metric)?;
         let max_l = self.max_level;
 
         let mut current_level = max_l;
@@ -269,17 +319,14 @@ impl HnswGraph {
             let mut changed = true;
             while changed {
                 changed = false;
-                if let Some(node) = self.nodes.get(&curr_obj) {
-                    if current_level < node.neighbors.len() {
-                        for &neighbor in &node.neighbors[current_level] {
-                            if let Some(n_node) = self.nodes.get(&neighbor) {
-                                let d = self.distance(query, &n_node.vector, metric)?;
-                                if d < curr_dist {
-                                    curr_dist = d;
-                                    curr_obj = neighbor;
-                                    changed = true;
-                                }
-                            }
+                let node = &self.nodes[curr_obj];
+                if current_level < node.neighbors.len() {
+                    for &neighbor in &node.neighbors[current_level] {
+                        let d = self.distance(query, &self.nodes[neighbor].vector, metric)?;
+                        if d < curr_dist {
+                            curr_dist = d;
+                            curr_obj = neighbor;
+                            changed = true;
                         }
                     }
                 }
@@ -291,55 +338,57 @@ impl HnswGraph {
         let w = self.search_layer(query, &[curr_obj], ef, 0, metric)?;
         let mut results: Vec<(u64, f32)> = w
             .into_iter()
-            .filter(|c| predicate(c.id))
+            .filter_map(|c| {
+                let id = self.nodes[c.slot].id;
+                if predicate(id) {
+                    Some((id, c.distance))
+                } else {
+                    None
+                }
+            })
             .take(k)
-            .map(|c| (c.id, c.distance))
             .collect();
         results.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         Ok(results)
     }
 
-    fn search_layer(&self, query: &[f32], enter_points: &[u64], ef: usize, level: usize, metric: DistanceMetric) -> Result<Vec<Candidate>, VdbError> {
-        let mut visited = HashSet::with_capacity(ef * 2);
+    fn search_layer(&self, query: &[f32], enter_points: &[usize], ef: usize, level: usize, metric: DistanceMetric) -> Result<Vec<Candidate>, VdbError> {
+        let mut visited = vec![false; self.nodes.len()];
         let mut v = BinaryHeap::with_capacity(ef);
         let mut c_list = Vec::with_capacity(ef + 1);
 
         for &ep in enter_points {
-            visited.insert(ep);
-            if let Some(node) = self.nodes.get(&ep) {
-                let d = self.distance(query, &node.vector, metric)?;
-                let candidate = Candidate { id: ep, distance: d };
+            if ep < self.nodes.len() && !visited[ep] {
+                visited[ep] = true;
+                let d = self.distance(query, &self.nodes[ep].vector, metric)?;
+                let candidate = Candidate { slot: ep, distance: d };
                 v.push(candidate.clone());
                 c_list.push(candidate);
             }
         }
-        c_list.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.id.cmp(&b.id)));
+        c_list.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.slot.cmp(&b.slot)));
 
-        while !v.is_empty() {
-            let curr = v.pop().unwrap();
+        while let Some(curr) = v.pop() {
             let farthest = c_list.last().unwrap();
 
             if curr.distance > farthest.distance && c_list.len() >= ef {
                 break;
             }
 
-            if let Some(node) = self.nodes.get(&curr.id) {
-                if level < node.neighbors.len() {
-                    for &neighbor in &node.neighbors[level] {
-                        if !visited.contains(&neighbor) {
-                            visited.insert(neighbor);
-                            if let Some(n_node) = self.nodes.get(&neighbor) {
-                                let d = self.distance(query, &n_node.vector, metric)?;
-                                let farthest_c = c_list.last().unwrap();
-                                if d < farthest_c.distance || c_list.len() < ef {
-                                    let candidate = Candidate { id: neighbor, distance: d };
-                                    v.push(candidate.clone());
-                                    c_list.push(candidate);
-                                    c_list.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.id.cmp(&b.id)));
-                                    if c_list.len() > ef {
-                                        c_list.truncate(ef);
-                                    }
-                                }
+            let node = &self.nodes[curr.slot];
+            if level < node.neighbors.len() {
+                for &neighbor in &node.neighbors[level] {
+                    if neighbor < visited.len() && !visited[neighbor] {
+                        visited[neighbor] = true;
+                        let d = self.distance(query, &self.nodes[neighbor].vector, metric)?;
+                        let farthest_c = c_list.last().unwrap();
+                        if d < farthest_c.distance || c_list.len() < ef {
+                            let candidate = Candidate { slot: neighbor, distance: d };
+                            v.push(candidate.clone());
+                            c_list.push(candidate);
+                            c_list.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.slot.cmp(&b.slot)));
+                            if c_list.len() > ef {
+                                c_list.truncate(ef);
                             }
                         }
                     }

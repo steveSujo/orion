@@ -116,3 +116,66 @@ fn test_search_sq8_quantization_relative_error() {
     let rel_err = (q_dist - exact_dist).abs() / (exact_dist + 1e-6);
     assert!(rel_err < 0.1, "SQ8 relative error {rel_err} too high");
 }
+
+#[test]
+fn test_adc_l2_sq8_matches_dequantized_within_tolerance() {
+    use orion::types::{adc_l2_sq8, adc_l2_sq8_scalar, dequantize_sq8, l2_distance, quantize_sq8};
+
+    // TC-M4-04: constant vector and extreme finite bounds never produce NaN/Inf
+    let constant = vec![0.5f32; 256];
+    let q_const = quantize_sq8(&constant);
+    assert_eq!(q_const.scale, 0.0);
+    assert!(q_const.min.is_finite());
+    let d_const = adc_l2_sq8(&constant, &q_const).unwrap();
+    assert!(d_const.is_finite() && d_const < 1e-6);
+
+    let extreme = vec![f32::MIN, f32::MAX, 0.0, -1.0];
+    let q_ext = quantize_sq8(&extreme);
+    assert!(q_ext.scale.is_finite());
+    let d_ext_self = adc_l2_sq8(&extreme, &q_ext).unwrap();
+    assert!(!d_ext_self.is_nan());
+    let d_ext_zero = adc_l2_sq8(&[0.0, 0.0, 0.0, 0.0], &q_ext).unwrap();
+    assert!(!d_ext_zero.is_nan());
+
+    // TC-M4-05: 8-lane fast-path vs scalar parity at D=256 and D=259
+    for dim in [256usize, 259usize] {
+        let query: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.013).sin()).collect();
+        let target: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.017).cos()).collect();
+        let qv = quantize_sq8(&target);
+        let simd_dist = adc_l2_sq8(&query, &qv).unwrap();
+        let scalar_dist = adc_l2_sq8_scalar(&query, &qv).unwrap();
+        assert!(
+            (simd_dist - scalar_dist).abs() < 1e-5,
+            "SIMD vs scalar mismatch at dim {dim}: {simd_dist} vs {scalar_dist}"
+        );
+        let deq = dequantize_sq8(&qv);
+        let deq_dist = l2_distance(&query, &deq).unwrap();
+        assert!(
+            (simd_dist - deq_dist).abs() < 1e-4,
+            "ADC vs dequantized mismatch at dim {dim}: {simd_dist} vs {deq_dist}"
+        );
+    }
+}
+
+#[test]
+fn test_hnsw_batch_and_slice_apis() {
+    use orion::graph::{HnswConfig, HnswGraph};
+    use orion::types::DistanceMetric;
+
+    let mut graph = HnswGraph::new(HnswConfig::default());
+    let v1 = [1.0f32, 0.0, 0.0, 0.0];
+    let v2 = [0.0f32, 1.0, 0.0, 0.0];
+    let bad = [0.0f32, f32::NAN, 0.0, 0.0];
+
+    // Atomic insert_batch rejects entire batch if any slice is non-finite
+    let err = graph.insert_batch(&[(1, &v1), (2, &bad)], DistanceMetric::L2);
+    assert!(matches!(err, Err(VdbError::NonFiniteVector { index: 1 })));
+    assert!(graph.is_empty());
+
+    graph.insert_batch(&[(1, &v1), (2, &v2)], DistanceMetric::L2).unwrap();
+    assert_eq!(graph.len(), 2);
+
+    graph.upsert_slice(2, &[0.9, 0.1, 0.0, 0.0], DistanceMetric::L2).unwrap();
+    let hits = graph.search(&[0.9, 0.1, 0.0, 0.0], 1, DistanceMetric::L2).unwrap();
+    assert_eq!(hits[0].0, 2);
+}

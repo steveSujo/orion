@@ -23,11 +23,23 @@ impl Vector {
     }
 }
 
+pub fn validate_finite(slice: &[f32]) -> Result<(), VdbError> {
+    if slice.is_empty() {
+        return Err(VdbError::InvalidParameter("Vector cannot be empty".to_string()));
+    }
+    for (index, &val) in slice.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(VdbError::NonFiniteVector { index });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuantizedVector {
     pub data: Vec<u8>,
-    pub min_val: f32,
-    pub max_val: f32,
+    pub min: f32,
+    pub scale: f32,
     pub dim: usize,
 }
 
@@ -108,39 +120,116 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> Result<f32, VdbError> {
 }
 
 pub fn quantize_sq8(vector: &[f32]) -> QuantizedVector {
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
     for &val in vector {
-        if val < min_val { min_val = val; }
-        if val > max_val { max_val = val; }
+        if val < min { min = val; }
+        if val > max { max = val; }
     }
 
-    let range = max_val - min_val;
-    let data = if range == 0.0 || range.is_nan() {
+    // Compute span in f64 so extreme finite bounds (f32::MAX - f32::MIN) never overflow to +Inf.
+    let span = (max as f64) - (min as f64);
+    let scale = if span == 0.0 || !span.is_finite() {
+        0.0
+    } else {
+        (span / 255.0) as f32
+    };
+
+    let data = if scale == 0.0 {
         vec![0u8; vector.len()]
     } else {
         vector.iter().map(|&val| {
-            let normalized = (val - min_val) / range;
+            let normalized = ((val as f64) - (min as f64)) / span;
             (normalized * 255.0).round().clamp(0.0, 255.0) as u8
         }).collect()
     };
 
     QuantizedVector {
         data,
-        min_val,
-        max_val,
+        min,
+        scale,
         dim: vector.len(),
     }
 }
 
 pub fn dequantize_sq8(quantized: &QuantizedVector) -> Vec<f32> {
-    let range = quantized.max_val - quantized.min_val;
-    if range == 0.0 {
-        return vec![quantized.min_val; quantized.dim];
+    if quantized.scale == 0.0 {
+        return vec![quantized.min; quantized.dim];
     }
     quantized.data.iter().map(|&q| {
-        (q as f32 / 255.0) * range + quantized.min_val
+        quantized.min + (q as f32) * quantized.scale
     }).collect()
+}
+
+pub fn adc_l2_sq8_raw(query: &[f32], code: &[u8], min: f32, scale: f32) -> Result<f32, VdbError> {
+    if query.len() != code.len() {
+        return Err(VdbError::DimensionMismatch {
+            expected: query.len(),
+            found: code.len(),
+        });
+    }
+    validate_finite(query)?;
+
+    let (q_chunks, q_rem) = query.as_chunks::<8>();
+    let (c_chunks, c_rem) = code.as_chunks::<8>();
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let mut acc4 = 0.0f32;
+    let mut acc5 = 0.0f32;
+    let mut acc6 = 0.0f32;
+    let mut acc7 = 0.0f32;
+
+    for (qc, cc) in q_chunks.iter().zip(c_chunks.iter()) {
+        let d0 = qc[0] - (min + (cc[0] as f32) * scale);
+        let d1 = qc[1] - (min + (cc[1] as f32) * scale);
+        let d2 = qc[2] - (min + (cc[2] as f32) * scale);
+        let d3 = qc[3] - (min + (cc[3] as f32) * scale);
+        let d4 = qc[4] - (min + (cc[4] as f32) * scale);
+        let d5 = qc[5] - (min + (cc[5] as f32) * scale);
+        let d6 = qc[6] - (min + (cc[6] as f32) * scale);
+        let d7 = qc[7] - (min + (cc[7] as f32) * scale);
+        acc0 += d0 * d0;
+        acc1 += d1 * d1;
+        acc2 += d2 * d2;
+        acc3 += d3 * d3;
+        acc4 += d4 * d4;
+        acc5 += d5 * d5;
+        acc6 += d6 * d6;
+        acc7 += d7 * d7;
+    }
+
+    let mut sum = (acc0 + acc1) + (acc2 + acc3) + (acc4 + acc5) + (acc6 + acc7);
+    for (&q, &c) in q_rem.iter().zip(c_rem.iter()) {
+        let d = q - (min + (c as f32) * scale);
+        sum += d * d;
+    }
+    Ok(sum.sqrt())
+}
+
+pub fn adc_l2_sq8(query: &[f32], quantized: &QuantizedVector) -> Result<f32, VdbError> {
+    adc_l2_sq8_raw(query, &quantized.data, quantized.min, quantized.scale)
+}
+
+pub fn adc_l2_sq8_scalar(query: &[f32], quantized: &QuantizedVector) -> Result<f32, VdbError> {
+    if query.len() != quantized.data.len() {
+        return Err(VdbError::DimensionMismatch {
+            expected: query.len(),
+            found: quantized.data.len(),
+        });
+    }
+    validate_finite(query)?;
+    let sum: f32 = query
+        .iter()
+        .zip(quantized.data.iter())
+        .map(|(&q, &c)| {
+            let d = q - (quantized.min + (c as f32) * quantized.scale);
+            d * d
+        })
+        .sum();
+    Ok(sum.sqrt())
 }
 
 pub fn quantized_l2_distance(a: &QuantizedVector, b: &QuantizedVector) -> Result<f32, VdbError> {
