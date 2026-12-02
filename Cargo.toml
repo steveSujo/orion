@@ -25,6 +25,10 @@ exclude = [
 name = "orion"
 path = "src/lib.rs"
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["storage"]
 storage = ["dep:memmap2", "dep:crc32fast"]
