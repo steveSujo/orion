@@ -1,7 +1,7 @@
 use crate::error::VdbError;
 use crate::types::{
-    Vector, QuantizedVector, DistanceMetric, Version, VectorEntry, VectorDelta,
-    quantize_sq8, dequantize_sq8,
+    Vector, QuantizedVector, DistanceMetric, NodeId, Version, VectorEntry, VectorDelta,
+    quantize_sq8, dequantize_sq8, watermark_allows,
 };
 use crate::graph::{HnswGraph, HnswConfig, HnswNode};
 use std::path::{Path, PathBuf};
@@ -316,6 +316,7 @@ pub struct VectorDatabase {
     node_id: u64,
     last_version: Version,
     entries: HashMap<u64, VectorEntry>,
+    compacted_horizon: BTreeMap<NodeId, Version>,
     delta_frames: usize,
     delta_bytes: u64,
     policy: CompactionPolicy,
@@ -451,6 +452,7 @@ impl VectorDatabase {
                 node_id: resolved_node_id,
                 last_version: Version { timestamp_ms: 0, counter: 0, node_id: resolved_node_id },
                 entries: HashMap::new(),
+                compacted_horizon: BTreeMap::new(),
                 delta_frames: 0,
                 delta_bytes: 0,
                 policy: CompactionPolicy::default(),
@@ -586,6 +588,16 @@ impl VectorDatabase {
             );
         }
 
+        let horizon_count = if cur.len() >= 4 { read_u32(&mut cur)? as usize } else { 0 };
+        let mut compacted_horizon = BTreeMap::new();
+        for _ in 0..horizon_count {
+            let origin = read_u64(&mut cur)?;
+            let timestamp_ms = read_u64(&mut cur)?;
+            let counter = read_u64(&mut cur)?;
+            let ver_node_id = read_u64(&mut cur)?;
+            compacted_horizon.insert(origin, Version { timestamp_ms, counter, node_id: ver_node_id });
+        }
+
         let resolved_node_id = options.node_id.unwrap_or_else(|| {
             if header.replica_node_id == 0 { generate_node_id() } else { header.replica_node_id }
         });
@@ -616,6 +628,7 @@ impl VectorDatabase {
             node_id: resolved_node_id,
             last_version,
             entries,
+            compacted_horizon,
             delta_frames: 0,
             delta_bytes: 0,
             policy: CompactionPolicy::default(),
@@ -876,10 +889,15 @@ impl VectorDatabase {
     }
 
     pub fn compact_at(&mut self, now_ms: u64) -> Result<(), VdbError> {
-        // Step A: Prune tombstones that have exceeded tombstone_ttl_ms.
+        // Step A: Prune tombstones that have exceeded tombstone_ttl_ms, recording compacted_horizon.
         let ttl = self.policy.tombstone_ttl_ms;
+        let mut pruned_versions = Vec::new();
         self.entries.retain(|_, entry| {
-            entry.value.is_some() || now_ms.saturating_sub(entry.version.timestamp_ms) < ttl
+            let keep = entry.value.is_some() || now_ms.saturating_sub(entry.version.timestamp_ms) < ttl;
+            if !keep {
+                pruned_versions.push(entry.version);
+            }
+            keep
         });
 
         // Step B: Enforce hard cap on retained tombstones (oldest first).
@@ -894,9 +912,22 @@ impl VectorDatabase {
                 tombstones.sort_unstable();
                 let to_drop = tombstones.len() - cap;
                 for (_, id) in tombstones.into_iter().take(to_drop) {
-                    self.entries.remove(&id);
+                    if let Some(removed) = self.entries.remove(&id) {
+                        pruned_versions.push(removed.version);
+                    }
                 }
             }
+        }
+
+        for ver in pruned_versions {
+            self.compacted_horizon
+                .entry(ver.node_id)
+                .and_modify(|h| {
+                    if ver > *h {
+                        *h = ver;
+                    }
+                })
+                .or_insert(ver);
         }
 
         // Step C: Rebuild HnswGraph from live entries only, flush atomically, truncate delta.
@@ -939,7 +970,13 @@ impl VectorDatabase {
         map
     }
 
-    pub fn export_delta(&self, since: &BTreeMap<u64, Version>) -> VectorDelta {
+    pub fn export_delta(&self, since: &BTreeMap<u64, Version>) -> Result<VectorDelta, VdbError> {
+        for (&origin, &horizon) in &self.compacted_horizon {
+            let peer_watermark = since.get(&origin).copied();
+            if !watermark_allows(peer_watermark, horizon) {
+                return Err(VdbError::SnapshotRequired { node_id: origin });
+            }
+        }
         let mut entries: Vec<(u64, Version, Option<QuantizedVector>)> = self
             .entries
             .iter()
@@ -951,7 +988,7 @@ impl VectorDatabase {
             .map(|(&id, entry)| (id, entry.version, entry.value.clone()))
             .collect();
         entries.sort_unstable_by_key(|(id, _, _)| *id);
-        VectorDelta { entries }
+        Ok(VectorDelta { entries })
     }
 
     pub fn merge(&mut self, delta: VectorDelta) -> Result<usize, VdbError> {
@@ -1070,6 +1107,14 @@ impl VectorDatabase {
                 }
                 None => body.push(0),
             }
+        }
+
+        write_u32(&mut body, self.compacted_horizon.len() as u32);
+        for (&origin, &ver) in &self.compacted_horizon {
+            write_u64(&mut body, origin);
+            write_u64(&mut body, ver.timestamp_ms);
+            write_u64(&mut body, ver.counter);
+            write_u64(&mut body, ver.node_id);
         }
 
         let crc32 = crc32fast::hash(&body);

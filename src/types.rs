@@ -43,12 +43,7 @@ pub struct QuantizedVector {
     pub dim: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Version {
-    pub timestamp_ms: u64,
-    pub counter: u64,
-    pub node_id: u64,
-}
+pub use orion_core_verified::{LwwSlot, NodeId, Version, version_cmp, watermark_allows};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorEntry {

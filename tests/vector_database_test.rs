@@ -370,8 +370,8 @@ fn test_crdt_two_peer_delta_merge_with_clock_skew() {
     peer_b.upsert(3, Vector::new(vec![0.0, 0.0, 1.0, 0.0]).unwrap()).unwrap();
 
     // Bidirectional sync using per-peer watermarks().
-    let delta_a_to_b = peer_a.export_delta(&peer_b.watermarks());
-    let delta_b_to_a = peer_b.export_delta(&peer_a.watermarks());
+    let delta_a_to_b = peer_a.export_delta(&peer_b.watermarks()).unwrap();
+    let delta_b_to_a = peer_b.export_delta(&peer_a.watermarks()).unwrap();
     assert_eq!(peer_b.merge(delta_a_to_b.clone()).unwrap(), 2);
     assert_eq!(peer_a.merge(delta_b_to_a).unwrap(), 1);
     // Idempotent re-merge applies 0 changes.
@@ -380,7 +380,7 @@ fn test_crdt_two_peer_delta_merge_with_clock_skew() {
     // Peer A deletes ID 2 and compacts (retaining tombstone); Peer B converges on merge.
     peer_a.delete(2).unwrap();
     peer_a.compact().unwrap();
-    let delete_delta = peer_a.export_delta(&peer_b.watermarks());
+    let delete_delta = peer_a.export_delta(&peer_b.watermarks()).unwrap();
     assert_eq!(peer_b.merge(delete_delta).unwrap(), 1);
     assert!(peer_b.get(2).is_err());
     assert_eq!(peer_b.search(&[0.0, 1.0, 0.0, 0.0], 5).unwrap().len(), 2);
@@ -470,4 +470,38 @@ fn test_zero_copy_vdb_mmap_and_crc32_validation() {
         VdbOpenOptions { verify_checksum: false, node_id: None },
     )
     .is_err());
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn test_compacted_horizon_returns_snapshot_required() {
+    use orion::database::CompactionPolicy;
+    use orion::error::VdbError;
+
+    let dir = tempdir().unwrap();
+    let path_a = dir.path().join("node_a.vdb");
+    let path_b = dir.path().join("node_b.vdb");
+    let path_c = dir.path().join("node_c.vdb");
+
+    let mut node_a = VectorDatabase::open_with_node_id(&path_a, None, Some(1)).unwrap();
+    let node_b = VectorDatabase::open_with_node_id(&path_b, None, Some(2)).unwrap();
+    let mut node_c = VectorDatabase::open_with_node_id(&path_c, None, Some(3)).unwrap();
+
+    node_a.set_compaction_policy(CompactionPolicy {
+        tombstone_ttl_ms: 0,
+        max_retained_tombstones: Some(0),
+        ..CompactionPolicy::multi_device()
+    });
+
+    node_c.upsert(10, Vector::new(vec![1.0, 0.0, 0.0, 0.0]).unwrap()).unwrap();
+    let delta_c = node_c.export_delta(&node_a.watermarks()).unwrap();
+    node_a.merge(delta_c).unwrap();
+
+    // Node A deletes ID 10 (wait 1ms or advance version) and compacts, pruning Node C's tombstone
+    node_a.delete(10).unwrap();
+    node_a.compact_at(u64::MAX / 2).unwrap();
+
+    // Node B has never seen Node C (or lags behind Node A's compacted_horizon for Node C)
+    let res = node_a.export_delta(&node_b.watermarks());
+    assert!(matches!(res, Err(VdbError::SnapshotRequired { .. })));
 }
