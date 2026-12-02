@@ -1,3 +1,10 @@
+//! Formally verified `#![no_std]` LWW-Element-Map CRDT ordering and merge core
+//! for [`orion-vdb`](https://crates.io/crates/orion-vdb).
+//!
+//! Isolating these primitives in a standalone `#![no_std]` crate guarantees zero
+//! `std` dependencies at compile time and provides a clean crate boundary for
+//! Charon/Aeneas extraction into Lean 4.
+
 #![no_std]
 
 use core::cmp::Ordering;
