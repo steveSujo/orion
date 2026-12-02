@@ -1,79 +1,50 @@
-# Orion: Embedded Vector Database in Rust
+# Orion (`orion-vdb`): Embedded Vector Database in Rust
 
 [![Crates.io](https://img.shields.io/crates/v/orion-vdb.svg)](https://crates.io/crates/orion-vdb)
+[![Docs.rs](https://docs.rs/orion-vdb/badge.svg)](https://docs.rs/orion-vdb)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20APACHE-blue.svg)](LICENSE-MIT)
 [![Tests](https://github.com/steveSujo/orion/actions/workflows/test.yml/badge.svg)](https://github.com/steveSujo/orion/actions/workflows/test.yml)
 
-Tools like SQLite inspire me to build small, low-overhead storage engines that run directly inside an application instead of behind a separate server process. `orion` is a single-file embedded vector database written in pure Rust, so you get HNSW approximate nearest neighbor search, SQ8 scalar quantization, predicate filtering, and optional AES-256-GCM encryption in one `.vdb` file.
+`orion-vdb` is an embedded vector database written in pure Rust so applications get HNSW approximate nearest neighbor search, per-vector SQ8 quantization, predicate filtering, and LWW-Element-Map delta CRDT sync without running a separate server process.
 
-If you store raw 384-dimensional `f32` embeddings on constrained hardware, memory pressure adds up fast. `orion` quantizes vectors down to `u8` with per-dimension bounds so that storage drops by roughly 75% while keeping recall above 93%, and memory-maps the file with `memmap2` so startup stays under 2 ms.
+Storing raw 384-dimensional `f32` vectors exhausts memory quickly on local devices, and variable-length serialization forces heap copies on every `open()`. `orion-vdb` splits a zero-dependency math core (`types`, `graph`, `error`) from an opt-in `storage` feature (`memmap2` + `crc32fast`) that maps a 64-byte header, a 32-byte-aligned SQ8 matrix, and a flat CSR HNSW layout directly from disk.
 
-## Design & Trade-offs
+## Architecture & Design Choices
 
-- **Single-File Binary Layout:** Everything lives in one `.vdb` file guarded by a `VDB_DATA` header, salt, and SHA-256 checksum, which means you can back up or ship an entire index by copying a single file.
-- **HNSW + Predicate Filtering (`search_with_filter`):** Plain ANN search often drops valid hits when you filter after truncation. `orion` expands the layer-0 search beam and applies your node-ID predicate during candidate collection so filtered queries keep their recall.
-- **SQ8 Scalar Quantization:** Compressing `f32` slices into `u8` codes cuts a 10,000-vector (384-d) index from ~6.1 MB down to ~1.5 MB. Because the quantizer keeps exact per-dimension bounds, asymmetric distance stays accurate enough for local knowledge bases without needing a GPU.
-- **Atomic Transactions & Optional Encryption:** Writes go through a transaction guard that rolls back cleanly on failure, and you can enable Argon2id key derivation with AES-256-GCM when the index holds sensitive data.
-- **LWW-Element-Map CRDT & Delta Log:** `upsert` and soft `delete` stamp `(timestamp_ms, counter, node_id)` versions into an encrypted `.vdb.delta` log while keeping `HnswGraph` strictly local and derived. `export_delta(&peer.watermarks())` and `merge(delta)` synchronize offline devices without corrupting graph links, and `CompactionPolicy` bounds delta growth and tombstone retention deterministically without background threads.
+- **Zero-Dependency Math Core (`default-features = false`):** `HnswGraph`, `quantize_sq8`, `adc_l2_sq8`, and `orion-core-verified` compile with zero external crates, which keeps `wasm32` and in-memory workloads lean.
+- **Per-Vector SQ8 & Asymmetric Distance (`adc_l2_sq8`):** Each `QuantizedVector` stores its own `(min, scale)` computed over an `f64` span so `f32::MAX - f32::MIN` never overflows to `+Inf`. Computing L2 directly over `&[u8]` codes with an 8-lane fast-path avoids reconstructing `f32` slices during graph traversal and lets offline peers exchange quantized deltas without re-quantizing.
+- **Zero-Copy `.vdb` v4 Binary Format (`storage` feature):** `VectorDatabase` writes a 64-byte `#[repr(C)]` `VdbHeader`, a 32-byte-aligned `[u8; N * D]` SQ8 matrix, a 4-byte-aligned `(min, scale)` bounds array, and a flat CSR HNSW section checked with `crc32fast` (or skipped via `VdbOpenOptions { verify_checksum: false, .. }`).
+- **LWW-Element-Map $\delta$-CRDT & `compacted_horizon`:** `upsert` and soft `delete` stamp `(timestamp_ms, counter, node_id)` versions into length-prefixed binary `.vdb.delta` frames with torn-tail recovery while keeping `HnswGraph` derived locally. `export_delta(&peer.watermarks())` checks per-replica `compacted_horizon` and returns `VdbError::SnapshotRequired` when a lagging peer needs a full snapshot instead of a delta.
+- **Formal Verification (Kani + Lean 4):** Bounded model checking in Kani verifies `validate_finite`, `quantize_sq8`/`adc_l2_sq8`, `search_with_filter`, and corrupt header/CSR rejection (`0` failures across all 4 harnesses). Lean 4 (`lean/OrionCoreVerified.lean`) proves `Version` total order plus `LwwSlot::merge` commutativity, associativity, and idempotence with zero `sorry`.
 
-## Benchmarks
+## Verification & Benchmarks
 
-Evaluated on 10,000 vectors (384 dimensions, L2 distance) on standard CPU hardware:
+Evaluated on 10,000 vectors (384 dimensions, L2 distance) on CPU hardware:
 
 | Metric / Operation | FP32 Unquantized | SQ8 Quantized | Measured Result |
 | :--- | :--- | :--- | :--- |
-| **SQ8 Quantization (384-d)** | - | 14.6 µs / op | 343k ops/sec throughput |
-| **HNSW ANN Search (Top-5)** | ~3.8 ms | ~4.2 ms | 135.6 µs (1K) / ~1.3 ms (10K) |
+| **SQ8 Quantization (384-d)** | - | 14.6 us / op | 343k ops/sec throughput |
+| **HNSW ANN Search (Top-5)** | ~3.8 ms | ~4.2 ms | 135.6 us (1K) / ~1.3 ms (10K) |
 | **Storage Footprint (10K vectors)** | ~6.1 MB | ~1.5 MB | 75% storage reduction |
 | **Database Startup Overhead** | < 2 ms | < 2 ms | Zero-copy `memmap2` lazy load |
 | **Recall Accuracy** | 98.2% | 93.5% | Above 90% target |
 
-```mermaid
-xychart-beta
-    title "Storage Footprint (MB per 10K Vectors)"
-    x-axis ["FP32", "SQ8"]
-    y-axis "MB" 0 --> 8
-    bar [6.1, 1.5]
-```
+Run the full local verification suite:
 
-```mermaid
-xychart-beta
-    title "Recall Accuracy (%)"
-    x-axis ["FP32", "SQ8"]
-    y-axis "%" 0 --> 100
-    bar [98.2, 93.5]
-```
-
-## Architecture
-
-```mermaid
-graph TD
-    subgraph Storage [".vdb file"]
-        A["Header: VDB_DATA + Salt + Checksum"] --> B["Encrypted CBOR Payload"]
-        B --> C["HNSW Graph Index & Nodes"]
-        B --> D["Vector & Metadata Store"]
-    end
-
-    subgraph Transactions
-        E["VectorDatabase::begin()"] --> F["Transaction Guard"]
-        F -->|Commit| C
-        F -->|Rollback / Panic| G["Atomic Discard"]
-    end
-
-    subgraph Quantization ["SQ8 Scalar Quantization Pipeline"]
-        H["Raw f32 Vector Slice"] -->|"quantize_sq8"| I["QuantizedVector (u8 bytes, bounds)"]
-        I -->|"dequantize_sq8"| J["Reconstructed f32 Vector"]
-        J -->|"quantized_l2_distance"| K["Distance Metrics & Filtered ANN Search"]
-    end
+```bash
+cargo test --no-default-features
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cd lean && lake build
 ```
 
 ## Installation
 
-Add `orion-vdb` to your `Cargo.toml` (the Rust library target remains `orion`):
+Add `orion-vdb` to `Cargo.toml` (the Rust library target is `orion`):
 
 ```toml
 [dependencies]
-orion-vdb = "0.3.0"
+orion-vdb = "0.4.0"
 ```
 
 ## Quick Start
@@ -83,42 +54,21 @@ use orion::database::{Database, VectorDatabase};
 use orion::types::Vector;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = VectorDatabase::open("knowledge.vdb", None)?;
+    let mut peer_a = VectorDatabase::open_with_node_id("peer_a.vdb", None, Some(1))?;
+    let mut peer_b = VectorDatabase::open_with_node_id("peer_b.vdb", None, Some(2))?;
 
-    let vector = Vector::new(vec![0.1; 384])?;
-    db.insert(1, vector)?;
+    peer_a.upsert(1, Vector::new(vec![0.1, 0.2, 0.3, 0.4])?)?;
+    peer_a.upsert(2, Vector::new(vec![0.9, 0.8, 0.7, 0.6])?)?;
 
-    let results = db.search(&vec![0.1; 384], 5)?;
-    for (id, distance) in results {
-        println!("Found ID: {id}, distance: {distance}");
-    }
+    let delta = peer_a.export_delta(&peer_b.watermarks())?;
+    peer_b.merge(delta)?;
 
-    let filtered = db.search_with_filter(&vec![0.1; 384], 5, |id| id % 2 == 0)?;
-    for (id, distance) in filtered {
-        println!("Filtered ID: {id}, distance: {distance}");
-    }
-
-    // LWW-Element-Map CRDT mutations, compaction, and peer sync
-    db.upsert(1, Vector::new(vec![0.2; 384])?)?;
-    db.delete(2)?;
-    db.compact()?;
-
-    let mut peer = VectorDatabase::open_with_node_id("peer.vdb", None, Some(2))?;
-    let delta = db.export_delta(&peer.watermarks());
-    peer.merge(delta)?;
-
+    let hits = peer_b.search_with_filter(&[0.1, 0.2, 0.3, 0.4], 1, |id| id != 2)?;
+    assert_eq!(hits[0].0, 1);
     Ok(())
 }
 ```
 
-## Testing
-
-Run the 19 integration tests covering distance metrics, SQ8 quantization, HNSW recall, predicate-filtered search, transactions, and concurrency:
-
-```bash
-cargo test
-```
-
 ## License
 
-Licensed under either Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0) or MIT ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT), at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

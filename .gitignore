@@ -4,9 +4,12 @@
 [Tt]arget/
 
 # Dev docs & agent working files
+.rough_docs/
+.venv/
 dev_docs/
 tasks/
 .holix/
+lean/.lake/
 AGENTS.md
 CODE_MANIFEST.md
 ROADMAP.md

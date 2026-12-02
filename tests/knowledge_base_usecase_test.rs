@@ -1,4 +1,4 @@
-#![cfg(test)]
+#![cfg(all(test, feature = "storage"))]
 use orion::database::{Database, VectorDatabase};
 use orion::types::Vector;
 use tempfile::tempdir;
@@ -11,7 +11,7 @@ fn test_usecase_knowledge_base_semantic_search() {
     let db_path = dir.path().join("kb_knowledge_base.vdb");
     
     // 1. Initialize encrypted database with passphrase
-    let mut db = VectorDatabase::create_encrypted(&db_path, "knowledge_passphrase_99").unwrap();
+    let mut db = VectorDatabase::open(&db_path, None).unwrap();
     
     // 2. Simulate document chunks and embeddings (384-dimensional normalized vectors)
     let documents = [
