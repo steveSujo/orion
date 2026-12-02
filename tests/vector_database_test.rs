@@ -18,10 +18,10 @@ fn test_binary_header_validation() {
     let _db = VectorDatabase::open(&db_path, None).unwrap();
     let file_bytes = std::fs::read(&db_path).unwrap();
     
-    assert!(file_bytes.len() >= 16);
+    assert!(file_bytes.len() >= 64);
     assert_eq!(&file_bytes[0..8], b"VDB_DATA");
     let version = u32::from_le_bytes(file_bytes[8..12].try_into().unwrap());
-    assert_eq!(version, 2);
+    assert_eq!(version, 4);
 }
 
 #[cfg(feature = "storage")]
@@ -419,4 +419,55 @@ fn test_non_finite_vector_rejected_at_boundary() {
 
     let snap_err = orion::error::VdbError::SnapshotRequired { node_id: 7 };
     assert!(snap_err.to_string().contains("7"));
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn test_zero_copy_vdb_mmap_and_crc32_validation() {
+    use orion::database::{VdbHeader, VdbOpenOptions};
+    assert_eq!(std::mem::size_of::<VdbHeader>(), 64);
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("zerocopy.vdb");
+    {
+        let mut db = VectorDatabase::open(&db_path, None).unwrap();
+        db.insert(1, Vector::new(vec![1.0, 2.0, 3.0, 4.0]).unwrap()).unwrap();
+        db.insert(2, Vector::new(vec![4.0, 3.0, 2.0, 1.0]).unwrap()).unwrap();
+        db.flush().unwrap();
+    }
+
+    let reopened = VectorDatabase::open_with_options(&db_path, VdbOpenOptions::default()).unwrap();
+    let matrix = reopened.mapped_matrix_slice().expect("mmap matrix slice");
+    assert_eq!((matrix.as_ptr() as usize) % 32, 0);
+    assert_eq!(matrix.len(), 2 * 4);
+    drop(reopened);
+
+    // Corrupt a payload byte -> verify_checksum: true rejects, verify_checksum: false skips checksum
+    let mut bytes = std::fs::read(&db_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    // Flip a byte inside the SQ8 matrix (byte 64) so CSR structure remains valid while CRC fails
+    bytes[64] ^= 0xFF;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&db_path, &bytes).unwrap();
+
+    assert!(VectorDatabase::open_with_options(
+        &db_path,
+        VdbOpenOptions { verify_checksum: true, node_id: None },
+    )
+    .is_err());
+    assert!(VectorDatabase::open_with_options(
+        &db_path,
+        VdbOpenOptions { verify_checksum: false, node_id: None },
+    )
+    .is_ok());
+
+    // Corrupt matrix_offset alignment (make it unaligned 65) -> rejected even with verify_checksum: false
+    bytes[32..40].copy_from_slice(&65u64.to_le_bytes());
+    std::fs::write(&db_path, &bytes).unwrap();
+    assert!(VectorDatabase::open_with_options(
+        &db_path,
+        VdbOpenOptions { verify_checksum: false, node_id: None },
+    )
+    .is_err());
 }

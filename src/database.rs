@@ -69,12 +69,6 @@ impl Default for CompactionPolicy {
     }
 }
 
-struct DatabasePayload {
-    graph: HnswGraph,
-    node_id: u64,
-    entries: HashMap<u64, VectorEntry>,
-}
-
 fn write_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
@@ -185,132 +179,138 @@ fn decode_delta_frame(bytes: &[u8]) -> Result<(u64, Version, Option<QuantizedVec
     Ok((id, Version { timestamp_ms, counter, node_id }, val))
 }
 
-fn encode_payload(payload: &DatabasePayload) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_u64(&mut buf, payload.node_id);
-    // HnswConfig
-    write_u32(&mut buf, payload.graph.config.m as u32);
-    write_u32(&mut buf, payload.graph.config.m0 as u32);
-    write_u32(&mut buf, payload.graph.config.ef_construction as u32);
-    write_u32(&mut buf, payload.graph.config.ef_search as u32);
-    write_f64(&mut buf, payload.graph.config.ml);
-    match payload.graph.entry_point {
-        Some(ep) => {
-            buf.push(1);
-            write_u64(&mut buf, ep as u64);
-        }
-        None => buf.push(0),
-    }
-    write_u32(&mut buf, payload.graph.max_level as u32);
-    write_u32(&mut buf, payload.graph.nodes.len() as u32);
-    for node in &payload.graph.nodes {
-        write_u64(&mut buf, node.id);
-        write_u32(&mut buf, node.vector.len() as u32);
-        for &x in &node.vector {
-            write_f32(&mut buf, x);
-        }
-        write_u32(&mut buf, node.level as u32);
-        write_u32(&mut buf, node.neighbors.len() as u32);
-        for layer in &node.neighbors {
-            write_u32(&mut buf, layer.len() as u32);
-            for &nbr in layer {
-                write_u64(&mut buf, nbr as u64);
-            }
-        }
-    }
-    write_u32(&mut buf, payload.entries.len() as u32);
-    for (&id, entry) in &payload.entries {
-        write_u64(&mut buf, id);
-        write_u64(&mut buf, entry.version.timestamp_ms);
-        write_u64(&mut buf, entry.version.counter);
-        write_u64(&mut buf, entry.version.node_id);
-        match &entry.value {
-            Some(qv) => {
-                buf.push(1);
-                encode_qv(&mut buf, qv);
-            }
-            None => buf.push(0),
-        }
-    }
-    buf
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VdbHeader {
+    pub magic: [u8; 8],
+    pub format_version: u32,
+    pub dim: u32,
+    pub node_count: u64,
+    pub replica_node_id: u64,
+    pub matrix_offset: u64,
+    pub bounds_offset: u64,
+    pub csr_offset: u64,
+    pub entry_point_or_none: u32,
+    pub crc32: u32,
 }
 
-fn decode_payload(bytes: &[u8]) -> Result<DatabasePayload, VdbError> {
-    let mut cur = bytes;
-    let node_id = read_u64(&mut cur)?;
-    let config = HnswConfig {
-        m: read_u32(&mut cur)? as usize,
-        m0: read_u32(&mut cur)? as usize,
-        ef_construction: read_u32(&mut cur)? as usize,
-        ef_search: read_u32(&mut cur)? as usize,
-        ml: read_f64(&mut cur)?,
-    };
-    if cur.is_empty() {
-        return Err(VdbError::Serialization("Unexpected EOF reading entry_point".to_string()));
+impl VdbHeader {
+    pub fn to_le_bytes(&self) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[0..8].copy_from_slice(&self.magic);
+        buf[8..12].copy_from_slice(&self.format_version.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.dim.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.node_count.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.replica_node_id.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.matrix_offset.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.bounds_offset.to_le_bytes());
+        buf[48..56].copy_from_slice(&self.csr_offset.to_le_bytes());
+        buf[56..60].copy_from_slice(&self.entry_point_or_none.to_le_bytes());
+        buf[60..64].copy_from_slice(&self.crc32.to_le_bytes());
+        buf
     }
-    let has_ep = cur[0];
-    cur = &cur[1..];
-    let entry_point = if has_ep == 1 { Some(read_u64(&mut cur)? as usize) } else { None };
-    let max_level = read_u32(&mut cur)? as usize;
-    let node_count = read_u32(&mut cur)? as usize;
-    let mut nodes = Vec::with_capacity(node_count);
-    let mut id_to_slot = HashMap::with_capacity(node_count);
-    for slot in 0..node_count {
-        let id = read_u64(&mut cur)?;
-        let vec_len = read_u32(&mut cur)? as usize;
-        let mut vector = Vec::with_capacity(vec_len);
-        for _ in 0..vec_len {
-            vector.push(read_f32(&mut cur)?);
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, VdbError> {
+        if bytes.len() < 64 {
+            return Err(VdbError::Serialization("Header smaller than 64 bytes".to_string()));
         }
-        let level = read_u32(&mut cur)? as usize;
-        let layer_count = read_u32(&mut cur)? as usize;
-        let mut neighbors = Vec::with_capacity(layer_count);
-        for _ in 0..layer_count {
-            let nbr_count = read_u32(&mut cur)? as usize;
-            let mut layer = Vec::with_capacity(nbr_count);
-            for _ in 0..nbr_count {
-                layer.push(read_u64(&mut cur)? as usize);
-            }
-            neighbors.push(layer);
-        }
-        id_to_slot.insert(id, slot);
-        nodes.push(HnswNode { id, vector, level, neighbors });
+        let mut magic = [0u8; 8];
+        magic.copy_from_slice(&bytes[0..8]);
+        Ok(Self {
+            magic,
+            format_version: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            dim: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            node_count: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            replica_node_id: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            matrix_offset: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+            bounds_offset: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            csr_offset: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            entry_point_or_none: u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
+            crc32: u32::from_le_bytes(bytes[60..64].try_into().unwrap()),
+        })
     }
-    let entry_count = read_u32(&mut cur)? as usize;
-    let mut entries = HashMap::with_capacity(entry_count);
-    for _ in 0..entry_count {
-        let id = read_u64(&mut cur)?;
-        let timestamp_ms = read_u64(&mut cur)?;
-        let counter = read_u64(&mut cur)?;
-        let ver_node_id = read_u64(&mut cur)?;
-        if cur.is_empty() {
-            return Err(VdbError::Serialization("Unexpected EOF reading entry value".to_string()));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VdbOpenOptions {
+    pub verify_checksum: bool,
+    pub node_id: Option<u64>,
+}
+
+impl Default for VdbOpenOptions {
+    fn default() -> Self {
+        Self {
+            verify_checksum: true,
+            node_id: None,
         }
-        let tag = cur[0];
-        cur = &cur[1..];
-        let value = match tag {
-            0 => None,
-            1 => Some(decode_qv(&mut cur)?),
-            _ => return Err(VdbError::Serialization("Invalid entry tag".to_string())),
-        };
-        entries.insert(
-            id,
-            VectorEntry {
-                version: Version { timestamp_ms, counter, node_id: ver_node_id },
-                value,
-            },
-        );
     }
-    Ok(DatabasePayload {
-        graph: HnswGraph { config, nodes, id_to_slot, entry_point, max_level },
-        node_id,
-        entries,
-    })
+}
+
+pub fn validate_vdb_layout(bytes: &[u8], verify_checksum: bool) -> Result<VdbHeader, VdbError> {
+    let header = VdbHeader::from_le_bytes(bytes)?;
+    if &header.magic != b"VDB_DATA" {
+        return Err(VdbError::Serialization("Invalid magic bytes".to_string()));
+    }
+    if header.format_version != 4 {
+        return Err(VdbError::Serialization(format!(
+            "Unsupported vdb format version: {}",
+            header.format_version
+        )));
+    }
+    let file_len = bytes.len() as u64;
+    if header.matrix_offset < 64
+        || header.matrix_offset % 32 != 0
+        || header.bounds_offset % 4 != 0
+        || header.csr_offset % 4 != 0
+        || header.matrix_offset > header.bounds_offset
+        || header.bounds_offset > header.csr_offset
+        || header.csr_offset > file_len
+    {
+        return Err(VdbError::Serialization("Invalid or unaligned section offsets".to_string()));
+    }
+
+    let matrix_bytes = header
+        .node_count
+        .checked_mul(header.dim as u64)
+        .ok_or_else(|| VdbError::Serialization("Matrix byte size overflow".to_string()))?;
+    if header
+        .matrix_offset
+        .checked_add(matrix_bytes)
+        .is_none_or(|end| end > header.bounds_offset)
+    {
+        return Err(VdbError::Serialization("Matrix section exceeds bounds_offset".to_string()));
+    }
+
+    let bounds_bytes = header
+        .node_count
+        .checked_mul(8)
+        .ok_or_else(|| VdbError::Serialization("Bounds byte size overflow".to_string()))?;
+    if header
+        .bounds_offset
+        .checked_add(bounds_bytes)
+        .is_none_or(|end| end > header.csr_offset)
+    {
+        return Err(VdbError::Serialization("Bounds section exceeds csr_offset".to_string()));
+    }
+
+    if verify_checksum {
+        let computed = crc32fast::hash(&bytes[64..]);
+        if computed != header.crc32 {
+            return Err(VdbError::ChecksumMismatch {
+                expected: format!("{:#010x}", header.crc32),
+                found: format!("{computed:#010x}"),
+            });
+        }
+    }
+
+    Ok(header)
 }
 
 pub struct VectorDatabase {
     path: PathBuf,
     delta_path: PathBuf,
+    mmap: Option<memmap2::Mmap>,
+    matrix_range: (usize, usize),
     graph: HnswGraph,
     metric: DistanceMetric,
     node_id: u64,
@@ -424,13 +424,28 @@ impl VectorDatabase {
         _key: Option<[u8; 32]>,
         node_id: Option<u64>,
     ) -> Result<Self, VdbError> {
+        Self::open_with_options(
+            path,
+            VdbOpenOptions {
+                verify_checksum: true,
+                node_id,
+            },
+        )
+    }
+
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        options: VdbOpenOptions,
+    ) -> Result<Self, VdbError> {
         let path = path.as_ref().to_path_buf();
         let delta_path = delta_path_for(&path);
         if !path.exists() {
-            let resolved_node_id = node_id.unwrap_or_else(generate_node_id);
-            let db = Self {
+            let resolved_node_id = options.node_id.unwrap_or_else(generate_node_id);
+            let mut db = Self {
                 path,
                 delta_path,
+                mmap: None,
+                matrix_range: (0, 0),
                 graph: HnswGraph::new(HnswConfig::default()),
                 metric: DistanceMetric::L2,
                 node_id: resolved_node_id,
@@ -445,47 +460,135 @@ impl VectorDatabase {
             return Ok(db);
         }
 
-        Self::validate_file_mmap(&path)?;
-
-        let mut file = File::open(&path)
+        let file = File::open(&path).map_err(|e| VdbError::Io(e.to_string()))?;
+        let mmap = unsafe { memmap2::Mmap::map(&file) }
             .map_err(|e| VdbError::Io(e.to_string()))?;
 
-        let mut magic = [0u8; 8];
-        file.read_exact(&mut magic)
-            .map_err(|e| VdbError::Io(e.to_string()))?;
-        if &magic != b"VDB_DATA" {
-            return Err(VdbError::Serialization("Invalid magic bytes".to_string()));
+        let header = validate_vdb_layout(&mmap, options.verify_checksum)?;
+        let n = header.node_count as usize;
+        let d = header.dim as usize;
+        let matrix_start = header.matrix_offset as usize;
+        let matrix_end = matrix_start + n * d;
+        let bounds_start = header.bounds_offset as usize;
+        let csr_start = header.csr_offset as usize;
+
+        let mut cur = &mmap[csr_start..];
+        let m = read_u32(&mut cur)? as usize;
+        let m0 = read_u32(&mut cur)? as usize;
+        let ef_construction = read_u32(&mut cur)? as usize;
+        let ef_search = read_u32(&mut cur)? as usize;
+        let ml = read_f64(&mut cur)?;
+        let max_level = read_u32(&mut cur)? as usize;
+        let total_layers = read_u32(&mut cur)? as usize;
+        let total_neighbors = read_u32(&mut cur)? as usize;
+
+        let mut node_ids = Vec::with_capacity(n);
+        for _ in 0..n {
+            node_ids.push(read_u64(&mut cur)?);
+        }
+        let mut node_levels = Vec::with_capacity(n);
+        for _ in 0..n {
+            node_levels.push(read_u32(&mut cur)? as usize);
         }
 
-        let mut version_bytes = [0u8; 4];
-        file.read_exact(&mut version_bytes)
-            .map_err(|e| VdbError::Io(e.to_string()))?;
-        let _version = u32::from_le_bytes(version_bytes);
-
-        let mut checksum_bytes = [0u8; 4];
-        file.read_exact(&mut checksum_bytes)
-            .map_err(|e| VdbError::Io(e.to_string()))?;
-        let expected_checksum = u32::from_le_bytes(checksum_bytes);
-
-        let mut raw_payload = Vec::new();
-        file.read_to_end(&mut raw_payload)
-            .map_err(|e| VdbError::Io(e.to_string()))?;
-
-        let computed_checksum = crc32fast::hash(&raw_payload);
-        if computed_checksum != expected_checksum {
-            return Err(VdbError::ChecksumMismatch {
-                expected: format!("{expected_checksum:#010x}"),
-                found: format!("{computed_checksum:#010x}"),
-            });
+        let mut layer_offsets = Vec::with_capacity(n + 1);
+        for _ in 0..=n {
+            layer_offsets.push(read_u32(&mut cur)? as usize);
+        }
+        if layer_offsets.first().copied() != Some(0)
+            || layer_offsets.last().copied() != Some(total_layers)
+            || layer_offsets.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err(VdbError::Serialization("Non-monotonic CSR layer_offsets".to_string()));
         }
 
-        let payload = decode_payload(&raw_payload)?;
+        let mut neighbor_offsets = Vec::with_capacity(total_layers + 1);
+        for _ in 0..=total_layers {
+            neighbor_offsets.push(read_u32(&mut cur)? as usize);
+        }
+        if neighbor_offsets.first().copied() != Some(0)
+            || neighbor_offsets.last().copied() != Some(total_neighbors)
+            || neighbor_offsets.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err(VdbError::Serialization("Non-monotonic CSR neighbor_offsets".to_string()));
+        }
 
-        let resolved_node_id = node_id.unwrap_or_else(|| {
-            if payload.node_id == 0 { generate_node_id() } else { payload.node_id }
+        let mut flat_neighbors = Vec::with_capacity(total_neighbors);
+        for _ in 0..total_neighbors {
+            let nbr = read_u32(&mut cur)? as usize;
+            if nbr >= n {
+                return Err(VdbError::Serialization("CSR neighbor_id out of bounds".to_string()));
+            }
+            flat_neighbors.push(nbr);
+        }
+
+        let mut nodes = Vec::with_capacity(n);
+        let mut id_to_slot = HashMap::with_capacity(n);
+        for slot in 0..n {
+            let id = node_ids[slot];
+            let level = node_levels[slot];
+            let b_off = bounds_start + slot * 8;
+            let min = f32::from_le_bytes(mmap[b_off..b_off + 4].try_into().unwrap());
+            let scale = f32::from_le_bytes(mmap[b_off + 4..b_off + 8].try_into().unwrap());
+            let row_start = matrix_start + slot * d;
+            let row = &mmap[row_start..row_start + d];
+            let vector = if scale == 0.0 {
+                vec![min; d]
+            } else {
+                row.iter().map(|&q| min + (q as f32) * scale).collect()
+            };
+
+            let l_start = layer_offsets[slot];
+            let l_end = layer_offsets[slot + 1];
+            let mut neighbors = Vec::with_capacity(l_end - l_start);
+            for l_idx in l_start..l_end {
+                let n_start = neighbor_offsets[l_idx];
+                let n_end = neighbor_offsets[l_idx + 1];
+                neighbors.push(flat_neighbors[n_start..n_end].to_vec());
+            }
+            id_to_slot.insert(id, slot);
+            nodes.push(HnswNode { id, vector, level, neighbors });
+        }
+
+        let entry_point = if header.entry_point_or_none == u32::MAX {
+            None
+        } else {
+            let ep = header.entry_point_or_none as usize;
+            if ep >= n {
+                return Err(VdbError::Serialization("Entry point out of bounds".to_string()));
+            }
+            Some(ep)
+        };
+
+        let entry_count = read_u32(&mut cur)? as usize;
+        let mut entries = HashMap::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let id = read_u64(&mut cur)?;
+            let timestamp_ms = read_u64(&mut cur)?;
+            let counter = read_u64(&mut cur)?;
+            let ver_node_id = read_u64(&mut cur)?;
+            if cur.is_empty() {
+                return Err(VdbError::Serialization("Unexpected EOF reading entry tag".to_string()));
+            }
+            let tag = cur[0];
+            cur = &cur[1..];
+            let value = match tag {
+                0 => None,
+                1 => Some(decode_qv(&mut cur)?),
+                _ => return Err(VdbError::Serialization("Invalid entry tag".to_string())),
+            };
+            entries.insert(
+                id,
+                VectorEntry {
+                    version: Version { timestamp_ms, counter, node_id: ver_node_id },
+                    value,
+                },
+            );
+        }
+
+        let resolved_node_id = options.node_id.unwrap_or_else(|| {
+            if header.replica_node_id == 0 { generate_node_id() } else { header.replica_node_id }
         });
-
-        let entries = payload.entries;
 
         let mut last_version = Version { timestamp_ms: 0, counter: 0, node_id: resolved_node_id };
         for entry in entries.values() {
@@ -500,7 +603,15 @@ impl VectorDatabase {
         let mut db = Self {
             path,
             delta_path,
-            graph: payload.graph,
+            mmap: Some(mmap),
+            matrix_range: (matrix_start, matrix_end),
+            graph: HnswGraph {
+                config: HnswConfig { m, m0, ef_construction, ef_search, ml },
+                nodes,
+                id_to_slot,
+                entry_point,
+                max_level,
+            },
             metric: DistanceMetric::L2,
             node_id: resolved_node_id,
             last_version,
@@ -513,6 +624,12 @@ impl VectorDatabase {
         db.replay_delta_log()?;
         db.maybe_compact()?;
         Ok(db)
+    }
+
+    pub fn mapped_matrix_slice(&self) -> Option<&[u8]> {
+        self.mmap
+            .as_ref()
+            .map(|m| &m[self.matrix_range.0..self.matrix_range.1])
     }
 
     pub fn validate_file_mmap(path: &Path) -> Result<bool, VdbError> {
@@ -872,16 +989,104 @@ impl VectorDatabase {
         Ok(applied)
     }
 
-    pub fn flush(&self) -> Result<(), VdbError> {
-        let payload = DatabasePayload {
-            graph: self.graph.clone(),
-            node_id: self.node_id,
-            entries: self.entries.clone(),
-        };
-        let raw_payload = encode_payload(&payload);
-        let checksum = crc32fast::hash(&raw_payload);
-        let tmp_path = temp_path_for(&self.path);
+    pub fn flush(&mut self) -> Result<(), VdbError> {
+        let n = self.graph.nodes.len();
+        let d = self.graph.nodes.first().map(|node| node.vector.len()).unwrap_or(0);
 
+        let matrix_offset: u64 = 64;
+        let matrix_size = n * d;
+        let bounds_offset_usize = (64 + matrix_size + 3) & !3;
+        let bounds_pad = bounds_offset_usize - (64 + matrix_size);
+        let bounds_size = n * 8;
+        let csr_offset_usize = bounds_offset_usize + bounds_size;
+
+        let mut body = Vec::with_capacity(matrix_size + bounds_pad + bounds_size + 256);
+        let mut bounds_buf = Vec::with_capacity(bounds_size);
+
+        for node in &self.graph.nodes {
+            let qv = quantize_sq8(&node.vector);
+            body.extend_from_slice(&qv.data);
+            bounds_buf.extend_from_slice(&qv.min.to_le_bytes());
+            bounds_buf.extend_from_slice(&qv.scale.to_le_bytes());
+        }
+        body.resize(body.len() + bounds_pad, 0);
+        body.extend_from_slice(&bounds_buf);
+
+        write_u32(&mut body, self.graph.config.m as u32);
+        write_u32(&mut body, self.graph.config.m0 as u32);
+        write_u32(&mut body, self.graph.config.ef_construction as u32);
+        write_u32(&mut body, self.graph.config.ef_search as u32);
+        write_f64(&mut body, self.graph.config.ml);
+        write_u32(&mut body, self.graph.max_level as u32);
+
+        let mut layer_offsets = Vec::with_capacity(n + 1);
+        let mut neighbor_offsets = Vec::new();
+        let mut flat_neighbors = Vec::new();
+        let mut total_layers = 0u32;
+        let mut total_neighbors = 0u32;
+
+        for node in &self.graph.nodes {
+            layer_offsets.push(total_layers);
+            for layer in &node.neighbors {
+                neighbor_offsets.push(total_neighbors);
+                for &nbr in layer {
+                    flat_neighbors.push(nbr as u32);
+                    total_neighbors += 1;
+                }
+                total_layers += 1;
+            }
+        }
+        layer_offsets.push(total_layers);
+        neighbor_offsets.push(total_neighbors);
+
+        write_u32(&mut body, total_layers);
+        write_u32(&mut body, total_neighbors);
+        for node in &self.graph.nodes {
+            write_u64(&mut body, node.id);
+        }
+        for node in &self.graph.nodes {
+            write_u32(&mut body, node.level as u32);
+        }
+        for off in layer_offsets {
+            write_u32(&mut body, off);
+        }
+        for off in neighbor_offsets {
+            write_u32(&mut body, off);
+        }
+        for nbr in flat_neighbors {
+            write_u32(&mut body, nbr);
+        }
+
+        write_u32(&mut body, self.entries.len() as u32);
+        for (&id, entry) in &self.entries {
+            write_u64(&mut body, id);
+            write_u64(&mut body, entry.version.timestamp_ms);
+            write_u64(&mut body, entry.version.counter);
+            write_u64(&mut body, entry.version.node_id);
+            match &entry.value {
+                Some(qv) => {
+                    body.push(1);
+                    encode_qv(&mut body, qv);
+                }
+                None => body.push(0),
+            }
+        }
+
+        let crc32 = crc32fast::hash(&body);
+        let header = VdbHeader {
+            magic: *b"VDB_DATA",
+            format_version: 4,
+            dim: d as u32,
+            node_count: n as u64,
+            replica_node_id: self.node_id,
+            matrix_offset,
+            bounds_offset: bounds_offset_usize as u64,
+            csr_offset: csr_offset_usize as u64,
+            entry_point_or_none: self.graph.entry_point.map(|ep| ep as u32).unwrap_or(u32::MAX),
+            crc32,
+        };
+
+        let tmp_path = temp_path_for(&self.path);
         {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -890,20 +1095,24 @@ impl VectorDatabase {
                 .open(&tmp_path)
                 .map_err(|e| VdbError::Io(e.to_string()))?;
 
-            file.write_all(b"VDB_DATA")
+            file.write_all(&header.to_le_bytes())
                 .map_err(|e| VdbError::Io(e.to_string()))?;
-            file.write_all(&2u32.to_le_bytes())
-                .map_err(|e| VdbError::Io(e.to_string()))?;
-            file.write_all(&checksum.to_le_bytes())
-                .map_err(|e| VdbError::Io(e.to_string()))?;
-            file.write_all(&raw_payload)
+            file.write_all(&body)
                 .map_err(|e| VdbError::Io(e.to_string()))?;
             file.sync_all()
                 .map_err(|e| VdbError::Io(e.to_string()))?;
         }
 
+        // Release any active Windows mmap handle before replacing the target file.
+        self.mmap = None;
         std::fs::rename(&tmp_path, &self.path)
             .map_err(|e| VdbError::Io(e.to_string()))?;
+
+        let file = File::open(&self.path).map_err(|e| VdbError::Io(e.to_string()))?;
+        let mmap = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|e| VdbError::Io(e.to_string()))?;
+        self.matrix_range = (64, 64 + matrix_size);
+        self.mmap = Some(mmap);
         Ok(())
     }
 
