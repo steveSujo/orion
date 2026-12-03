@@ -7,7 +7,7 @@ use crate::graph::{BuildOptions, HnswGraph, HnswConfig, HnswNode};
 use std::path::{Path, PathBuf};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write, ErrorKind};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type DatabaseError = VdbError;
@@ -792,28 +792,36 @@ impl VectorDatabase {
         &mut self,
         frames: &[(u64, Version, Option<QuantizedVector>)],
     ) -> Result<(), VdbError> {
+        self.append_delta_frames_with_sync(frames, true)
+    }
+
+    fn append_delta_frames_with_sync(
+        &mut self,
+        frames: &[(u64, Version, Option<QuantizedVector>)],
+        sync: bool,
+    ) -> Result<(), VdbError> {
         if frames.is_empty() {
             return Ok(());
         }
+        let mut buf = Vec::with_capacity(frames.len() * 64);
+        for &(id, ver, ref val) in frames {
+            let payload = encode_delta_frame(id, ver, val);
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&payload);
+        }
+
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.delta_path)
             .map_err(|e| VdbError::Io(e.to_string()))?;
 
-        let mut added_bytes = 0u64;
-        for &(id, ver, ref val) in frames {
-            let payload = encode_delta_frame(id, ver, val);
-            let len_bytes = (payload.len() as u32).to_le_bytes();
-            file.write_all(&len_bytes)
-                .map_err(|e| VdbError::Io(e.to_string()))?;
-            file.write_all(&payload)
-                .map_err(|e| VdbError::Io(e.to_string()))?;
-            added_bytes += 4 + payload.len() as u64;
+        file.write_all(&buf).map_err(|e| VdbError::Io(e.to_string()))?;
+        if sync {
+            file.sync_all().map_err(|e| VdbError::Io(e.to_string()))?;
         }
-        file.sync_all().map_err(|e| VdbError::Io(e.to_string()))?;
         self.delta_frames += frames.len();
-        self.delta_bytes += added_bytes;
+        self.delta_bytes += buf.len() as u64;
         Ok(())
     }
 
@@ -1005,6 +1013,86 @@ impl VectorDatabase {
         self.append_delta_frames(&[(id, version, None)])?;
         self.maybe_compact()?;
         Ok(version)
+    }
+
+    pub fn upsert_batch(
+        &mut self,
+        items: &[(u64, &[f32])],
+        sync_on_batch: bool,
+    ) -> Result<Vec<Version>, VdbError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expected_dim = self
+            .graph
+            .nodes
+            .first()
+            .map(|n| n.vector.len())
+            .unwrap_or(items[0].1.len());
+
+        let mut seen_ids = BTreeSet::new();
+        for &(id, slice) in items {
+            validate_finite(slice)?;
+            if slice.len() != expected_dim {
+                return Err(VdbError::DimensionMismatch {
+                    expected: expected_dim,
+                    found: slice.len(),
+                });
+            }
+            if !seen_ids.insert(id) {
+                return Err(VdbError::DuplicateId(id));
+            }
+        }
+
+        let mut versions = Vec::with_capacity(items.len());
+        let mut frames = Vec::with_capacity(items.len());
+        for &(id, slice) in items {
+            let qv = quantize_sq8(slice);
+            let dequantized = dequantize_sq8(&qv);
+            self.graph.upsert(id, dequantized, self.metric)?;
+            let version = self.next_version();
+            self.entries.insert(
+                id,
+                VectorEntry {
+                    version,
+                    value: Some(qv.clone()),
+                },
+            );
+            versions.push(version);
+            frames.push((id, version, Some(qv)));
+        }
+
+        self.append_delta_frames_with_sync(&frames, sync_on_batch)?;
+        self.maybe_compact()?;
+        Ok(versions)
+    }
+
+    pub fn delete_batch(
+        &mut self,
+        ids: &[u64],
+        sync_on_batch: bool,
+    ) -> Result<Vec<Version>, VdbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut versions = Vec::with_capacity(ids.len());
+        let mut frames = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let version = self.next_version();
+            self.entries.insert(
+                id,
+                VectorEntry {
+                    version,
+                    value: None,
+                },
+            );
+            versions.push(version);
+            frames.push((id, version, None));
+        }
+
+        self.append_delta_frames_with_sync(&frames, sync_on_batch)?;
+        self.maybe_compact()?;
+        Ok(versions)
     }
 
     pub fn should_compact(&self) -> bool {

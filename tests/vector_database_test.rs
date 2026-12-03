@@ -591,3 +591,68 @@ fn test_database_build_bulk_sets_compacted_horizon_and_zero_deltas() {
     assert_eq!(delta.entries[0].0, 4);
     assert_eq!(reopened.search(&[0.0, 0.0, 0.0, 1.0], 1).unwrap()[0].0, 4);
 }
+
+#[cfg(feature = "storage")]
+#[test]
+fn test_upsert_batch_atomic_validation_and_single_write() {
+    use orion::error::VdbError;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("batch.vdb");
+    let mut db = VectorDatabase::open_with_node_id(&db_path, None, Some(7)).unwrap();
+
+    // Empty batches are no-ops with zero disk writes
+    assert_eq!(db.upsert_batch(&[], false).unwrap(), Vec::new());
+    assert_eq!(db.delete_batch(&[], false).unwrap(), Vec::new());
+    assert_eq!(db.delta_stats(), (0, 0));
+
+    let v1 = [1.0f32, 0.0, 0.0, 0.0];
+    let v2 = [0.0f32, 1.0, 0.0, 0.0];
+    let nan = [0.0f32, f32::NAN, 0.0, 0.0];
+    let short = [1.0f32, 0.0];
+
+    // TC-M5-08: NaN mid-batch leaves zero partial state
+    let err = db.upsert_batch(&[(1, &v1[..]), (2, &v2[..]), (3, &nan[..])], false);
+    assert!(matches!(err, Err(VdbError::NonFiniteVector { index: 1 })));
+    assert!(db.get(1).is_err());
+    assert!(db.get(2).is_err());
+    assert_eq!(db.delta_stats(), (0, 0));
+
+    // TC-M5-10: intra-batch duplicate and dim mismatch fail closed
+    assert!(matches!(
+        db.upsert_batch(&[(1, &v1[..]), (1, &v2[..])], false),
+        Err(VdbError::DuplicateId(1))
+    ));
+    assert!(matches!(
+        db.upsert_batch(&[(1, &v1[..]), (2, &short[..])], false),
+        Err(VdbError::DimensionMismatch { expected: 4, found: 2 })
+    ));
+    assert_eq!(db.delta_stats(), (0, 0));
+
+    // TC-M5-09: valid batch writes contiguous frames with strictly monotonic versions
+    let vers = db
+        .upsert_batch(&[(1, &v1[..]), (2, &v2[..])], false)
+        .unwrap();
+    assert_eq!(vers.len(), 2);
+    assert!(vers[0] < vers[1]);
+    assert_eq!(db.delta_stats().0, 2);
+
+    // Overwriting an existing DB ID inside a new batch succeeds
+    let v1_new = [0.5f32, 0.5, 0.0, 0.0];
+    let v3 = [0.0f32, 0.0, 1.0, 0.0];
+    db.upsert_batch(&[(1, &v1_new[..]), (3, &v3[..])], false)
+        .unwrap();
+    assert_eq!(db.delta_stats().0, 4);
+
+    // Batched delete with sync_on_batch: true
+    let del_vers = db.delete_batch(&[2], true).unwrap();
+    assert_eq!(del_vers.len(), 1);
+    assert!(db.get(2).is_err());
+    assert_eq!(db.delta_stats().0, 5);
+    drop(db);
+
+    let reopened = VectorDatabase::open_with_node_id(&db_path, None, Some(7)).unwrap();
+    assert!(reopened.get(1).is_ok());
+    assert!(reopened.get(2).is_err());
+    assert!(reopened.get(3).is_ok());
+}
