@@ -1,6 +1,6 @@
 use crate::error::VdbError;
 use crate::types::{DistanceMetric, l2_distance, cosine_similarity, dot_product, validate_finite};
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone)]
@@ -20,6 +20,44 @@ impl Default for HnswConfig {
             m0: 32,
             ef_construction: 100,
             ef_search: 64,
+            ml: 1.0 / (m as f64).ln(),
+        }
+    }
+}
+
+/// Options controlling bulk cold-build of an [`HnswGraph`] or `VectorDatabase`.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildOptions {
+    pub m: usize,
+    pub m0: usize,
+    pub ef_construction: usize,
+    pub ef_search: usize,
+    pub metric: DistanceMetric,
+    pub node_id: Option<u64>,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        let cfg = HnswConfig::default();
+        Self {
+            m: cfg.m,
+            m0: cfg.m0,
+            ef_construction: cfg.ef_construction,
+            ef_search: cfg.ef_search,
+            metric: DistanceMetric::L2,
+            node_id: None,
+        }
+    }
+}
+
+impl BuildOptions {
+    pub fn to_hnsw_config(&self) -> HnswConfig {
+        let m = self.m.max(2);
+        HnswConfig {
+            m,
+            m0: self.m0.max(m),
+            ef_construction: self.ef_construction,
+            ef_search: self.ef_search,
             ml: 1.0 / (m as f64).ln(),
         }
     }
@@ -121,6 +159,17 @@ impl HnswGraph {
         self.upsert(id, vector.to_vec(), metric)
     }
 
+    pub fn build_bulk(entries: &[(u64, &[f32])], opts: BuildOptions) -> Result<Self, VdbError> {
+        if entries.is_empty() {
+            return Err(VdbError::InvalidParameter(
+                "Cannot build_bulk from empty entries".to_string(),
+            ));
+        }
+        let mut graph = Self::new(opts.to_hnsw_config());
+        graph.insert_batch(entries, opts.metric)?;
+        Ok(graph)
+    }
+
     pub fn insert_batch(&mut self, items: &[(u64, &[f32])], metric: DistanceMetric) -> Result<(), VdbError> {
         if items.is_empty() {
             return Ok(());
@@ -131,7 +180,7 @@ impl HnswGraph {
             .map(|n| n.vector.len())
             .unwrap_or(items[0].1.len());
 
-        let mut seen_ids = Vec::with_capacity(items.len());
+        let mut seen_ids = BTreeSet::new();
         for &(id, slice) in items {
             validate_finite(slice)?;
             if slice.len() != expected_dim {
@@ -140,10 +189,9 @@ impl HnswGraph {
                     found: slice.len(),
                 });
             }
-            if self.id_to_slot.contains_key(&id) || seen_ids.contains(&id) {
+            if self.id_to_slot.contains_key(&id) || !seen_ids.insert(id) {
                 return Err(VdbError::DuplicateId(id));
             }
-            seen_ids.push(id);
         }
 
         self.nodes.reserve(items.len());
@@ -174,9 +222,10 @@ impl HnswGraph {
                     let mut changed = true;
                     while changed {
                         changed = false;
-                        if current_level < self.nodes[curr_obj].neighbors.len() {
-                            for i in 0..self.nodes[curr_obj].neighbors[current_level].len() {
-                                let neighbor = self.nodes[curr_obj].neighbors[current_level][i];
+                        let scan_obj = curr_obj;
+                        if current_level < self.nodes[scan_obj].neighbors.len() {
+                            for i in 0..self.nodes[scan_obj].neighbors[current_level].len() {
+                                let neighbor = self.nodes[scan_obj].neighbors[current_level][i];
                                 let d = self.distance(&vector, &self.nodes[neighbor].vector, metric)?;
                                 if d < curr_dist {
                                     curr_dist = d;
@@ -243,6 +292,15 @@ impl HnswGraph {
                                 sorted_list.pop();
                             }
                             sorted_list.push(new_slot);
+                        }
+                        for &dropped in &n_list {
+                            if dropped != new_slot && !sorted_list.contains(&dropped) {
+                                if let Some(d_node) = self.nodes.get_mut(dropped) {
+                                    if current_level < d_node.neighbors.len() {
+                                        d_node.neighbors[current_level].retain(|&x| x != n_slot);
+                                    }
+                                }
+                            }
                         }
                         self.nodes[n_slot].neighbors[current_level] = sorted_list;
                     }

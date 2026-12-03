@@ -3,7 +3,7 @@ members = [".", "orion-core-verified"]
 
 [package]
 name = "orion-vdb"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Steve Sujo <65121688+steveSujo@users.noreply.github.com>"]
 edition = "2021"
 description = "Single-file embedded vector database in pure Rust with HNSW, SQ8 quantization, zero-copy mmap storage, and LWW-Element-Map CRDT sync."
@@ -32,11 +32,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["storage"]
 storage = ["dep:memmap2", "dep:crc32fast"]
+rayon = ["dep:rayon"]
 
 [dependencies]
 orion-core-verified = { version = "0.4.0", path = "orion-core-verified" }
 memmap2 = { version = "0.5", optional = true }
 crc32fast = { version = "1.4", optional = true }
+rayon = { version = "1.10", optional = true }
 
 [dev-dependencies]
 criterion = "0.4"

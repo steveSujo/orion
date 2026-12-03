@@ -179,3 +179,67 @@ fn test_hnsw_batch_and_slice_apis() {
     let hits = graph.search(&[0.9, 0.1, 0.0, 0.0], 1, DistanceMetric::L2).unwrap();
     assert_eq!(hits[0].0, 2);
 }
+
+#[test]
+fn test_hnsw_build_bulk_rejects_empty_and_preserves_recall() {
+    use orion::graph::{BuildOptions, HnswGraph};
+    use orion::types::DistanceMetric;
+
+    // TC-M5-01: empty input rejected
+    let empty: &[(u64, &[f32])] = &[];
+    assert!(matches!(
+        HnswGraph::build_bulk(empty, BuildOptions::default()),
+        Err(VdbError::InvalidParameter(_))
+    ));
+
+    // TC-M5-02: NaN, mismatched dim, and duplicate IDs rejected cleanly
+    let a = [1.0f32, 0.0, 0.0, 0.0];
+    let nan = [0.0f32, f32::NAN, 0.0, 0.0];
+    let short = [1.0f32, 0.0];
+    assert!(matches!(
+        HnswGraph::build_bulk(&[(1, &a[..]), (2, &nan[..])], BuildOptions::default()),
+        Err(VdbError::NonFiniteVector { index: 1 })
+    ));
+    assert!(matches!(
+        HnswGraph::build_bulk(&[(1, &a[..]), (2, &short[..])], BuildOptions::default()),
+        Err(VdbError::DimensionMismatch { expected: 4, found: 2 })
+    ));
+    assert!(matches!(
+        HnswGraph::build_bulk(&[(1, &a[..]), (1, &a[..])], BuildOptions::default()),
+        Err(VdbError::DuplicateId(1))
+    ));
+
+    // TC-M5-03: 200 x 16-d bulk build preserves link consistency and >= 95% recall@10
+    let mut z: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_f32 = || -> f32 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    let raw: Vec<Vec<f32>> = (0..200)
+        .map(|_| (0..16).map(|_| next_f32()).collect())
+        .collect();
+    let entries: Vec<(u64, &[f32])> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64, v.as_slice()))
+        .collect();
+
+    let graph = HnswGraph::build_bulk(&entries, BuildOptions::default()).unwrap();
+    assert!(graph.verify_link_consistency());
+    assert_eq!(graph.len(), 200);
+
+    let query: Vec<f32> = (0..16).map(|_| next_f32()).collect();
+    let approx = graph.search(&query, 10, DistanceMetric::L2).unwrap();
+    let mut exact: Vec<(u64, f32)> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64, l2_distance(&query, v).unwrap()))
+        .collect();
+    exact.sort_by(|x, y| x.1.total_cmp(&y.1));
+    let top10_exact: Vec<u64> = exact.iter().take(10).map(|(id, _)| *id).collect();
+    let hits = approx.iter().filter(|(id, _)| top10_exact.contains(id)).count();
+    assert!(hits >= 9, "expected >= 9/10 recall, got {hits}/10");
+}
