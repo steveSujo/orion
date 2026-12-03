@@ -530,3 +530,64 @@ fn test_corrupt_vdb_header_rejected_safely() {
     let truncated = &bytes[..header.csr_offset as usize + 4];
     assert!(validate_csr_layout(truncated, &header).is_err());
 }
+
+#[cfg(feature = "storage")]
+#[test]
+fn test_database_build_bulk_sets_compacted_horizon_and_zero_deltas() {
+    use orion::error::VdbError;
+    use orion::graph::BuildOptions;
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("bulk.vdb");
+    let stale_delta = dir.path().join("bulk.vdb.delta");
+
+    // Pre-seed stale .vdb.delta to verify build_bulk removes/truncates it
+    std::fs::write(&stale_delta, b"stale_delta_garbage").unwrap();
+
+    let v1 = [1.0f32, 0.0, 0.0, 0.0];
+    let v2 = [0.0f32, 1.0, 0.0, 0.0];
+    let v3 = [0.0f32, 0.0, 1.0, 0.0];
+
+    let db = VectorDatabase::build_bulk(
+        &db_path,
+        &[(1, &v1[..]), (2, &v2[..]), (3, &v3[..])],
+        BuildOptions {
+            node_id: Some(42),
+            ..BuildOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(db.delta_stats(), (0, 0));
+    assert!(!stale_delta.exists() || std::fs::metadata(&stale_delta).unwrap().len() == 0);
+    let matrix = db.mapped_matrix_slice().expect("mmap matrix slice");
+    assert_eq!((matrix.as_ptr() as usize) % 32, 0);
+    assert_eq!(matrix.len(), 3 * 4);
+
+    // TC-M5-07: empty watermarks against bulk-built DB returns SnapshotRequired
+    let empty_wm = BTreeMap::new();
+    assert!(matches!(
+        db.export_delta(&empty_wm),
+        Err(VdbError::SnapshotRequired { node_id: 42 })
+    ));
+    drop(db);
+
+    // Reopen + TC-M5-05: upsert_slice valid/empty/NaN + post-bulk delta continuity
+    let mut reopened = VectorDatabase::open_with_node_id(&db_path, None, Some(42)).unwrap();
+    assert_eq!(reopened.delta_stats(), (0, 0));
+    let wm = reopened.watermarks();
+
+    assert!(reopened.upsert_slice(4, &[]).is_err());
+    assert!(matches!(
+        reopened.upsert_slice(4, &[0.0, f32::NAN, 0.0, 0.0]),
+        Err(VdbError::NonFiniteVector { index: 1 })
+    ));
+    assert_eq!(reopened.delta_stats(), (0, 0));
+
+    reopened.upsert_slice(4, &[0.0, 0.0, 0.0, 1.0]).unwrap();
+    let delta = reopened.export_delta(&wm).unwrap();
+    assert_eq!(delta.entries.len(), 1);
+    assert_eq!(delta.entries[0].0, 4);
+    assert_eq!(reopened.search(&[0.0, 0.0, 0.0, 1.0], 1).unwrap()[0].0, 4);
+}

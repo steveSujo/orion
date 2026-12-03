@@ -1,9 +1,9 @@
 use crate::error::VdbError;
 use crate::types::{
     Vector, QuantizedVector, DistanceMetric, NodeId, Version, VectorEntry, VectorDelta,
-    quantize_sq8, dequantize_sq8, watermark_allows,
+    quantize_sq8, dequantize_sq8, watermark_allows, validate_finite,
 };
-use crate::graph::{HnswGraph, HnswConfig, HnswNode};
+use crate::graph::{BuildOptions, HnswGraph, HnswConfig, HnswNode};
 use std::path::{Path, PathBuf};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write, ErrorKind};
@@ -898,7 +898,12 @@ impl VectorDatabase {
     }
 
     pub fn upsert(&mut self, id: u64, vector: Vector) -> Result<Version, VdbError> {
-        let qv = quantize_sq8(&vector.data);
+        self.upsert_slice(id, &vector.data)
+    }
+
+    pub fn upsert_slice(&mut self, id: u64, values: &[f32]) -> Result<Version, VdbError> {
+        validate_finite(values)?;
+        let qv = quantize_sq8(values);
         let dequantized = dequantize_sq8(&qv);
         self.graph.upsert(id, dequantized, self.metric)?;
         let version = self.next_version();
@@ -912,6 +917,80 @@ impl VectorDatabase {
         self.append_delta_frames(&[(id, version, Some(qv))])?;
         self.maybe_compact()?;
         Ok(version)
+    }
+
+    pub fn build_bulk(
+        path: impl AsRef<Path>,
+        entries: &[(u64, &[f32])],
+        opts: BuildOptions,
+    ) -> Result<Self, VdbError> {
+        let graph = HnswGraph::build_bulk(entries, opts)?;
+        let path = path.as_ref().to_path_buf();
+        let delta_path = delta_path_for(&path);
+        if delta_path.exists() {
+            std::fs::remove_file(&delta_path).map_err(|e| VdbError::Io(e.to_string()))?;
+        }
+
+        let resolved_node_id = opts.node_id.unwrap_or_else(generate_node_id);
+        let base_ts = current_time_ms();
+
+        #[cfg(feature = "rayon")]
+        let quantized: Vec<(u64, QuantizedVector)> = {
+            use rayon::prelude::*;
+            entries
+                .par_iter()
+                .map(|&(id, slice)| (id, quantize_sq8(slice)))
+                .collect()
+        };
+        #[cfg(not(feature = "rayon"))]
+        let quantized: Vec<(u64, QuantizedVector)> = entries
+            .iter()
+            .map(|&(id, slice)| (id, quantize_sq8(slice)))
+            .collect();
+
+        let mut entries_map = HashMap::with_capacity(quantized.len());
+        let mut last_version = Version {
+            timestamp_ms: base_ts,
+            counter: 0,
+            node_id: resolved_node_id,
+        };
+        for (idx, (id, qv)) in quantized.into_iter().enumerate() {
+            let ver = Version {
+                timestamp_ms: base_ts,
+                counter: idx as u64,
+                node_id: resolved_node_id,
+            };
+            last_version = ver;
+            entries_map.insert(
+                id,
+                VectorEntry {
+                    version: ver,
+                    value: Some(qv),
+                },
+            );
+        }
+
+        let mut compacted_horizon = BTreeMap::new();
+        compacted_horizon.insert(resolved_node_id, last_version);
+
+        let mut db = Self {
+            path,
+            delta_path,
+            mmap: None,
+            matrix_range: (0, 0),
+            graph,
+            metric: opts.metric,
+            node_id: resolved_node_id,
+            last_version,
+            entries: entries_map,
+            compacted_horizon,
+            delta_frames: 0,
+            delta_bytes: 0,
+            policy: CompactionPolicy::default(),
+            auto_compact: true,
+        };
+        db.flush()?;
+        Ok(db)
     }
 
     pub fn delete(&mut self, id: u64) -> Result<Version, VdbError> {
