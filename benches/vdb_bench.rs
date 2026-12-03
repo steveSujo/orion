@@ -1,5 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use orion::database::{Database, VectorDatabase};
+use orion::database::{Database, VdbOpenOptions, VectorDatabase};
+use orion::graph::BuildOptions;
 use orion::types::{Vector, quantize_sq8, dequantize_sq8};
 use tempfile::tempdir;
 
@@ -36,5 +37,54 @@ fn bench_vector_operations(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_vector_operations);
+fn bench_bulk_40k_256d(c: &mut Criterion) {
+    let mut group = c.benchmark_group("bulk_40k_256d");
+    group.sample_size(10);
+
+    let raw: Vec<Vec<f32>> = (0..40_000)
+        .map(|i| (0..256).map(|j| (((i * 31 + j) % 997) as f32) * 0.001).collect())
+        .collect();
+    let entries: Vec<(u64, &[f32])> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64, v.as_slice()))
+        .collect();
+
+    let dir = tempdir().unwrap();
+    let bulk_path = dir.path().join("bulk_40k.vdb");
+    let db = VectorDatabase::build_bulk(&bulk_path, &entries, BuildOptions::default()).unwrap();
+    drop(db);
+
+    group.bench_function("open_40k_256d_verify_false", |b| {
+        b.iter(|| {
+            let db = VectorDatabase::open_with_options(
+                black_box(&bulk_path),
+                VdbOpenOptions {
+                    verify_checksum: false,
+                    node_id: None,
+                },
+            )
+            .unwrap();
+            black_box(db.delta_stats());
+        });
+    });
+
+    group.bench_function("open_40k_256d_verify_true", |b| {
+        b.iter(|| {
+            let db = VectorDatabase::open_with_options(
+                black_box(&bulk_path),
+                VdbOpenOptions {
+                    verify_checksum: true,
+                    node_id: None,
+                },
+            )
+            .unwrap();
+            black_box(db.delta_stats());
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_vector_operations, bench_bulk_40k_256d);
 criterion_main!(benches);

@@ -26,7 +26,9 @@ Evaluated on 10,000 vectors (384 dimensions, L2 distance) on CPU hardware:
 | **SQ8 Quantization (384-d)** | - | 14.6 us / op | 343k ops/sec throughput |
 | **HNSW ANN Search (Top-5)** | ~3.8 ms | ~4.2 ms | 135.6 us (1K) / ~1.3 ms (10K) |
 | **Storage Footprint (10K vectors)** | ~6.1 MB | ~1.5 MB | 75% storage reduction |
-| **Database Startup Overhead** | < 2 ms | < 2 ms | Zero-copy `memmap2` lazy load |
+| **Database Startup Overhead (10K)** | < 2 ms | < 2 ms | Zero-copy `memmap2` lazy load |
+| **Cold Open (40K x 256-d, `verify_checksum: false`)** | - | 144.29 ms | Criterion `--release` (`[141.52 ms, 147.44 ms]`) |
+| **Cold Open (40K x 256-d, `verify_checksum: true`)** | - | 125.44 ms | Criterion `--release` (`[123.25 ms, 128.38 ms]`) |
 | **Recall Accuracy** | 98.2% | 93.5% | Above 90% target |
 
 Run the full local verification suite:
@@ -44,7 +46,7 @@ Add `orion-vdb` to `Cargo.toml` (the Rust library target is `orion`):
 
 ```toml
 [dependencies]
-orion-vdb = "0.4.0"
+orion-vdb = "0.5.0"
 ```
 
 ## Quick Start
